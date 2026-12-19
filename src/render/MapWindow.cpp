@@ -2514,7 +2514,9 @@ namespace oc4::render
 
 		bool plotHelpWanted(std::pair<int, int> plot)
 		{
-			return plotHelp && plot.first >= 0 && !panning && !orbiting && clock - restingSince >= 0.4 && !overInterface();
+			// Retail CvInterface::getHelpString (0x00509930) calls CvGameTextMgr::getPlotHelp
+			// immediately with zero hover delay whenever the mouse is over a map plot.
+			return plotHelp && plot.first >= 0 && !panning && !orbiting && !overInterface();
 		}
 
 		// The mouse over the minimap or one of the interface's panels or controls.

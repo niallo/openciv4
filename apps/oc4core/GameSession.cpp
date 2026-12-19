@@ -459,6 +459,7 @@ namespace oc4::host
 			throw std::runtime_error("CyPlayer.AI_updateFoundValues failed");
 		wb.attr("applyInitialItems")();
 		game.initScoreCalculation();
+		game.updateScore(true);
 		game.setFinalInitialized(true);
 		game.initEvents();
 		m_python.callFunction("CvAppInterface", "preGameStart", nullptr);
@@ -496,6 +497,7 @@ namespace oc4::host
 
 		game.setInitialItems(); // free techs, starting plots, starting units
 		game.initScoreCalculation();
+		game.updateScore(true);
 		game.setFinalInitialized(true);
 		game.initEvents();
 		// As the original engine: CvAppInterface.preGameStart(), then the "GameStart" event (BUG

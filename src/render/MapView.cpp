@@ -1284,37 +1284,38 @@ float4 PSWater(WaterOut i) : SV_Target
 
 			movePathModel.nodes.push_back({ "MovePath" });
 
-			// 1. Subtle dark backdrop disc inside the destination ring for crisp numeral contrast.
+			// 1. Subtle dark backdrop disc inside the destination ring for numeral contrast.
 			scene::DrawItem backdrop;
 			backdrop.node = 0;
-			backdrop.material = makeMovePathMaterial({ 0.02f, 0.05f, 0.09f }, 0.36f, false);
-			appendGroundDisc(backdrop, worldPts.back(), 0.35f * plot, 28, 2.0f);
+			backdrop.material = makeMovePathMaterial({ 0.02f, 0.04f, 0.07f }, 0.22f, false);
+			appendGroundDisc(backdrop, worldPts.back(), 0.34f * plot, 28, 2.0f);
 
-			// 2. Outer translucent additive glow (ribbon + target ring + subtle turn-boundary nodes).
+			// 2. Soft outer fringe (standard alpha blend matching retail Selection_Waypoint.nif
+			// NiAlphaProperty 0x32ed SrcAlpha/InvSrcAlpha — avoids additive neon blowout).
 			scene::DrawItem halo;
 			halo.node = 0;
-			halo.material = makeMovePathMaterial(colors.halo, colors.haloAlpha, true);
-			const float destStop = std::max(0.0f, totalLen - 0.34f * plot);
-			appendRibbonStrip(halo, spline, arcLen, 0.20f * plot, destStop, 0.16f * plot,
-				{ -0.17f * plot, -0.055f * plot, 0.055f * plot, 0.17f * plot }, 2.2f);
+			halo.material = makeMovePathMaterial(colors.halo, colors.haloAlpha, false);
+			const float destStop = std::max(0.0f, totalLen - 0.35f * plot);
+			appendRibbonStrip(halo, spline, arcLen, 0.20f * plot, destStop, 0.14f * plot,
+				{ -0.090f * plot, -0.032f * plot, 0.032f * plot, 0.090f * plot }, 2.2f);
 			appendGroundRing(halo, worldPts.back(),
-				{ 0.24f * plot, 0.34f * plot, 0.41f * plot, 0.50f * plot },
+				{ 0.29f * plot, 0.35f * plot, 0.405f * plot, 0.46f * plot },
 				{ 0.0f, 1.0f, 1.0f, 0.0f }, 36, 2.4f);
 
-			// 3. Inner bright core (ribbon + crisp destination ring).
+			// 3. Crisp inner ribbon (retail CvWaypointBeam width 10/180 = 0.056 * plot) and destination ring.
 			scene::DrawItem core;
 			core.node = 0;
 			core.material = makeMovePathMaterial(colors.core, colors.coreAlpha, false);
-			appendRibbonStrip(core, spline, arcLen, 0.20f * plot, destStop, 0.16f * plot,
-				{ -0.072f * plot, -0.024f * plot, 0.024f * plot, 0.072f * plot }, 2.6f);
+			appendRibbonStrip(core, spline, arcLen, 0.20f * plot, destStop, 0.14f * plot,
+				{ -0.044f * plot, -0.018f * plot, 0.018f * plot, 0.044f * plot }, 2.6f);
 			appendGroundRing(core, worldPts.back(),
-				{ 0.33f * plot, 0.36f * plot, 0.395f * plot, 0.425f * plot },
+				{ 0.34f * plot, 0.365f * plot, 0.395f * plot, 0.42f * plot },
 				{ 0.0f, 1.0f, 1.0f, 0.0f }, 36, 2.8f);
 
 			// 4. Subtle turn-boundary nodes along multi-turn reachable paths.
 			scene::DrawItem nodes;
 			nodes.node = 0;
-			nodes.material = makeMovePathMaterial(colors.node, 0.78f, false);
+			nodes.material = makeMovePathMaterial(colors.node, 0.62f, false);
 			if (movePath.reachable)
 			{
 				for (size_t i = 1; i + 1 < movePath.points.size(); ++i)
@@ -1322,10 +1323,10 @@ float4 PSWater(WaterOut i) : SV_Target
 					if (movePath.points[i + 1].turn == movePath.points[i].turn)
 						continue;
 					appendGroundRing(halo, worldPts[i],
-						{ 0.09f * plot, 0.14f * plot, 0.18f * plot, 0.24f * plot },
-						{ 0.0f, 0.7f, 0.7f, 0.0f }, 20, 2.5f);
+						{ 0.10f * plot, 0.14f * plot, 0.175f * plot, 0.22f * plot },
+						{ 0.0f, 0.65f, 0.65f, 0.0f }, 20, 2.5f);
 					appendGroundRing(nodes, worldPts[i],
-						{ 0.13f * plot, 0.155f * plot, 0.175f * plot, 0.20f * plot },
+						{ 0.135f * plot, 0.155f * plot, 0.175f * plot, 0.195f * plot },
 						{ 0.0f, 1.0f, 1.0f, 0.0f }, 20, 2.85f);
 				}
 			}
@@ -5494,25 +5495,29 @@ float4 PSWater(WaterOut i) : SV_Target
 
 	MapView::MovePathColors MapView::selectMovePathColors(bool reachable, bool attack)
 	{
+		// Retail BTS 3.19 CvWaypoint (0x004cf7f2) + CvWaypointBeam (0x004cfd59):
+		// - Normal move: untinted (1,1,1) over GroundSelectionWaypoint.dds (soft cool silver-white
+		//   core ~0.68 alpha, muted cool slate-blue fringe) & DashedLine_Vertical_NoCaps.dds.
+		// - Attack / unreachable: (1,0,0) red tint over the same soft alpha-blended ring.
 		if (!reachable || attack)
 		{
 			return {
-				.core = { 1.0f, 0.62f, 0.56f },
-				.halo = { 0.95f, 0.16f, 0.14f },
-				.node = { 1.0f, 0.34f, 0.28f },
-				.numeral = { 1.0f, 0.92f, 0.90f },
-				.coreAlpha = 0.92f,
-				.haloAlpha = 0.48f,
+				.core = { 0.88f, 0.24f, 0.20f },
+				.halo = { 0.62f, 0.10f, 0.09f },
+				.node = { 0.82f, 0.22f, 0.18f },
+				.numeral = { 0.98f, 0.86f, 0.84f },
+				.coreAlpha = 0.74f,
+				.haloAlpha = 0.28f,
 				.warning = true,
 			};
 		}
 		return {
-			.core = { 0.72f, 0.96f, 1.0f },
-			.halo = { 0.10f, 0.68f, 1.0f },
-			.node = { 0.45f, 0.88f, 1.0f },
-			.numeral = { 0.96f, 0.99f, 1.0f },
-			.coreAlpha = 0.92f,
-			.haloAlpha = 0.44f,
+			.core = { 0.86f, 0.89f, 0.93f },
+			.halo = { 0.44f, 0.50f, 0.62f },
+			.node = { 0.78f, 0.82f, 0.88f },
+			.numeral = { 0.95f, 0.96f, 0.98f },
+			.coreAlpha = 0.72f,
+			.haloAlpha = 0.26f,
 			.warning = false,
 		};
 	}

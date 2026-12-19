@@ -527,13 +527,18 @@ int main()
 		MapWindow::PlotMarks::Mark explicitStyle{ 1, 2, 0, { 1, 1, 1 }, 1.0f, false, false, false, 23 };
 		check(MapWindow::decodePlotStyle(explicitStyle) == 23, "explicit style field overrides encoded layer");
 
-		// Move-To / Go-To path color selection tests
-		const auto cyan = MapView::selectMovePathColors(true, false);
-		check(!cyan.warning && cyan.halo.b > cyan.halo.r && cyan.core.b > cyan.core.r, "reachable non-attack path selects glowing cyan/blue palette");
+		// Move-To / Go-To path color selection tests (retail soft silver-white normal, muted red warning)
+		const auto normal = MapView::selectMovePathColors(true, false);
+		check(!normal.warning && normal.halo.b > normal.halo.r && normal.core.b > normal.core.r &&
+			normal.coreAlpha <= 0.75f && normal.haloAlpha <= 0.32f,
+			"reachable non-attack path selects retail soft cool-white palette and moderate alpha");
 		const auto unreach = MapView::selectMovePathColors(false, false);
-		check(unreach.warning && unreach.halo.r > unreach.halo.b && unreach.core.r > unreach.core.b, "unreachable path selects red warning palette");
+		check(unreach.warning && unreach.halo.r > unreach.halo.b && unreach.core.r > unreach.core.b &&
+			unreach.coreAlpha <= 0.78f && unreach.haloAlpha <= 0.32f,
+			"unreachable path selects retail muted red warning palette");
 		const auto attack = MapView::selectMovePathColors(true, true);
-		check(attack.warning && attack.halo.r > attack.halo.b && attack.core.r > attack.core.b, "reachable attack path selects red warning palette");
+		check(attack.warning && attack.halo.r > attack.halo.b && attack.core.r > attack.core.b,
+			"reachable attack path selects retail muted red warning palette");
 
 		// Move-To path wrap-seam unwrapping tests
 		const std::vector<MapView::MovePath::Point> seamPath = { { 39, 10, 1 }, { 0, 10, 1 }, { 1, 11, 2 } };

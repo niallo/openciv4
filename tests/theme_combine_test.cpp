@@ -338,8 +338,8 @@ skin Skin_ColorKey_Plain
 		const float worldIcon = MapWindow::yieldCellSizeForTile(worldTilePx);
 		const float cityIcon = MapWindow::yieldCellSizeForTile(cityTilePx);
 		check(cityIcon > worldIcon && cityIcon >= 24.0f, "yield icon size scales up proportionally in city screen");
-		check(MapWindow::yieldCellSizeForTile(5.0f) >= 12.0f, "yield icon size clamps lower bound");
-		check(MapWindow::yieldCellSizeForTile(1000.0f) <= 48.0f, "yield icon size clamps upper bound");
+		check(MapWindow::yieldCellSizeForTile(5.0f) >= 18.0f, "yield icon size clamps lower bound");
+		check(MapWindow::yieldCellSizeForTile(1000.0f) <= 56.0f, "yield icon size clamps upper bound");
 	}
 
 	// GTML <link=...> parsing and UiLayer hit-testing / click delivery.

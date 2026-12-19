@@ -2185,9 +2185,9 @@ namespace oc4::render
 				return sx > -40 && sy > -40 && sx < overlay->screenWidth() + 40 && sy < overlay->screenHeight() + 40;
 			};
 			const float zoom = std::clamp(12 * plot() / camera.distance, 0.6f, 1.4f);
-			// Retail yields.dds vertical 16-cell strip (3 yields x 5 stacks + 1 blank):
+			// Retail vertical_symbols.dds vertical 16-cell strip (3 yields x 5 stacks + 1 blank):
 			// decoded and cached once by ButtonArt; falls back to scaled GameFont glyphs if absent.
-			const ButtonArt::Icon* yieldAtlas = (low && showYields) ? art.icon("Art/Interface/Symbols/yields.dds") : nullptr;
+			const ButtonArt::Icon* yieldAtlas = (low && showYields) ? art.icon("Art/Interface/Symbols/vertical_symbols.dds") : nullptr;
 			if (yieldAtlas && (yieldAtlas->width == 0 || yieldAtlas->height < yieldAtlas->width * uint32_t(MapWindow::kYieldAtlasCells)))
 				yieldAtlas = nullptr;
 			struct Bubble { float x, y; const ButtonArt::Icon* icon; float side; };
@@ -2205,7 +2205,7 @@ namespace oc4::render
 						float sx = 0, sy = 0, clipW = 0;
 						if (!toScreen((float(x) + 0.5f) * plot(), (float(y) + 0.5f) * plot(), 0, sx, sy, &clipW))
 							continue;
-						float yieldAlpha = 1.0f;
+						float yieldAlpha = cityView ? 1.0f : 0.88f;
 						if (cityView && activeCityX >= 0 && activeCityY >= 0)
 						{
 							if (!inCityBfc(x, y, activeCityX, activeCityY, map.width, map.height, map.wrapX, map.wrapY))
@@ -2229,8 +2229,8 @@ namespace oc4::render
 							if (activeCols > 0)
 							{
 								const float cellSize = MapWindow::yieldCellSizeForTile(tilePx);
-								const float colStep = cellSize * 0.80f;
-								const float rowStep = cellSize * 0.72f;
+								const float colStep = cellSize * 0.72f;
+								const float rowStep = cellSize * 0.68f;
 								const float startX = sx - colStep * 0.5f * float(activeCols - 1);
 								int colIdx = 0;
 								for (int k = 0; k < 3; ++k)
@@ -3079,8 +3079,8 @@ namespace oc4::render
 	float MapWindow::yieldCellSizeForTile(float tileScreenSize)
 	{
 		if (tileScreenSize <= 0.0f)
-			return 12.0f;
-		return std::clamp(tileScreenSize * 0.22f, 12.0f, 48.0f);
+			return 18.0f;
+		return std::clamp(tileScreenSize * 0.34f, 18.0f, 56.0f);
 	}
 
 	MapWindow::YieldAtlasRect MapWindow::yieldAtlasCellRect(int atlasIndex, uint32_t texWidth, uint32_t texHeight)

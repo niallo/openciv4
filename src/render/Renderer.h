@@ -1,0 +1,522 @@
+#pragma once
+
+// Renderer for scene::Model instances through SDL's GPU API: models are uploaded once and drawn
+// any number of times per frame with their own node transforms, visibility, animated materials
+// and team colour. Blended items of all instances are drawn last, back to front. Other passes
+// (the map's terrain) draw between beginFrame and endFrame in pass() and share the frame
+// constants (kFrameConstantsHlsl, uniform slot 0 of both stages).
+
+#include "core/AssetResolver.h"
+#include "scene/NifScene.h"
+
+#include <SDL3/SDL_gpu.h>
+
+#include <DirectXMath.h>
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <tuple>
+#include <unordered_set>
+#include <vector>
+
+struct SDL_Window;
+
+namespace oc4::render
+{
+	struct Camera
+	{
+		Vec3 target;
+		float yaw = 0.6f;    // radians around Z (Civ4 is Z-up)
+		float pitch = 0.35f; // radians above the XY plane
+		float distance = 100;
+		float fovY = 0.75f;
+		float centreUp = 0.5f; // where on the screen what it looks at is drawn: 0 bottom, 1 top
+
+		Vec3 eye() const;
+		// The perspective (right-handed, DirectXMath's row-vector order), shifted up or down so
+		// that the target is drawn at centreUp.
+		DirectX::XMMATRIX projection(float aspect, float nearZ, float farZ) const;
+		// The screen's up in the world: towards where the camera looks along the ground, so that
+		// it still holds looking straight down.
+		Vec3 up() const;
+	};
+
+	struct RenderStats
+	{
+		size_t drawItems = 0, vertices = 0, triangles = 0;
+		size_t textures = 0, missingTextures = 0;
+		std::vector<std::string> missing;
+	};
+
+	struct PassStats
+	{
+		uint32_t renderPasses = 0;    // SDL_BeginGPURenderPass calls in the last submitted frame
+		uint32_t copyPasses = 0;      // SDL_BeginGPUCopyPass calls in the last submitted frame
+		uint32_t stagedUploads = 0;   // uploads batched into the pre-render upload command buffer
+		uint32_t inlineUploads = 0;   // uploads that interrupted an open render pass (WAR hazard)
+		uint32_t swapchainCopies = 0; // 1:1 hardware texture copies to the swapchain in present()
+		uint32_t swapchainBlits = 0;  // shader/scaling blits to the swapchain in present()
+	};
+
+	enum class SwapchainTransfer : uint8_t
+	{
+		Copy, // 1:1 dimensions and matching pixel format: hardware copy pass, no shader/filter overhead
+		Blit  // dimensions or format differ: SDL_BlitGPUTexture with linear filtering
+	};
+
+	enum class TextureFormat : uint8_t
+	{
+		// RGBA16 is unorm: SDL GPU cannot sample integer formats, so shaders read whole values as round(v * 65535).
+		BGRA8, BC1, BC2, BC3, R8, RG8, R32Float, RGBA16
+	};
+
+	// A texture (2D or an array of them) on the GPU, released with its last owner.
+	class GpuImage
+	{
+	public:
+		GpuImage(SDL_GPUDevice* device, SDL_GPUTexture* texture) : device(device), texture(texture) {}
+		~GpuImage() { SDL_ReleaseGPUTexture(device, texture); }
+		GpuImage(const GpuImage&) = delete;
+		GpuImage& operator=(const GpuImage&) = delete;
+
+		SDL_GPUDevice* device;
+		SDL_GPUTexture* texture;
+		uint32_t width = 0, height = 0, layers = 1, mips = 1;
+		TextureFormat format = TextureFormat::BGRA8;
+		bool coverage = false; // (the overlay's: one byte of coverage a pixel)
+	};
+
+	class GpuBuffer
+	{
+	public:
+		GpuBuffer(SDL_GPUDevice* device, SDL_GPUBuffer* buffer, uint32_t size) : device(device), buffer(buffer), size(size) {}
+		~GpuBuffer() { SDL_ReleaseGPUBuffer(device, buffer); }
+		GpuBuffer(const GpuBuffer&) = delete;
+		GpuBuffer& operator=(const GpuBuffer&) = delete;
+
+		SDL_GPUDevice* device;
+		SDL_GPUBuffer* buffer;
+		uint32_t size;
+	};
+
+	// A model's draw items on the GPU.
+	class GpuModel
+	{
+	public:
+		const RenderStats& stats() const { return m_stats; }
+
+	private:
+		friend class Renderer;
+
+		struct Mesh
+		{
+			std::shared_ptr<GpuBuffer> vb, ib;
+			uint32_t indexCount = 0;
+			scene::Material material;
+			const GpuImage* texture = nullptr; // owned by the renderer's texture cache
+			const GpuImage* decal = nullptr;
+			const GpuImage* gloss = nullptr;
+			const GpuImage* glow = nullptr;
+			const GpuImage* leader[4]{}; // the leaders' shader's maps: environment, normals, specular, environment mask
+			int node = -1;
+			bool skinned = false;
+			std::vector<int> bones;
+			std::vector<Affine> skinToBone;
+			Vec3 localCenter; // rigid: in node space
+			Vec3 bindCenter;  // skinned: model space, bind pose
+		};
+
+		std::vector<Mesh> m_meshes;
+		std::vector<const GpuImage*> m_particleTextures; // by scene::Model::particles
+		RenderStats m_stats;
+	};
+
+	// The frame constants (uniform slot 0) as HLSL, for other passes' shaders; UNIFORMS is the
+	// stage's space (space1 in a vertex shader, space3 in a pixel shader).
+	inline constexpr char kFrameConstantsHlsl[] = R"hlsl(
+cbuffer Frame : register(b0, UNIFORMS)
+{
+	float4x4 viewProj;
+	float3 lightDir;     float pad0;
+	float3 lightColor;   float pad1;
+	float3 ambientLight; float pad2;
+	float3 eyePos;       float fogDistance; // the distance fog: the camera's distance from what it looks at (0: none)
+	float4 groundGrid;   // terrain heights: 1 / cell size, columns, rows, wrap width (0: none)
+	float4 fogGrid;      // the fog of war: plot size (0: none), columns, rows, wrap (1 X, 2 Y)
+	float4 globe;        // the globe view: the point it is centred on (xy), its radius (z, 0: flat), the map's wrap width (w)
+	float3 unitLightDir;     float pad4; // the units' own light (flags bit 14): Art/Terrain/Lights/UnitLight.nif
+	float3 unitLightColor;   float pad5;
+	float3 unitAmbientLight; float pad6;
+};
+
+// The globe view: the map wrapped round a sphere centred under the point looked at, its width
+// once round (heights above the sphere's surface).
+float3 globeBend(float3 p)
+{
+	if (globe.z <= 0)
+		return p;
+	float2 d = p.xy - globe.xy;
+	if (globe.w > 0)
+		d.x -= globe.w * round(d.x / globe.w);
+	const float len = length(d);
+	const float a = min(len / globe.z, 3.14159);
+	const float2 dir = len > 1e-4 ? d / len : float2(0, 0);
+	const float h = globe.z + p.z;
+	return float3(globe.xy + dir * h * sin(a), h * cos(a) - globe.z);
+}
+
+// The original's distance fog (the landscape's iFogR/G/B: black), linear in the distance from the
+// eye: none up to 1.2 times the camera's distance from the point it looks at, black at 1.8 times.
+// So it scales with the zoom: seen straight down nothing is that far; at the tilted zooms the top
+// of the view (its corners most) darkens. The multiplier for a colour at p (bent: as drawn).
+float distanceFog(float3 p)
+{
+	if (fogDistance <= 0)
+		return 1;
+	return saturate((1.8 - length(p - eyePos) / fogDistance) / 0.6);
+}
+)hlsl";
+
+	inline constexpr Vec3 kDefaultTeamColor{ 0.75f, 0.12f, 0.10f };
+
+	// The overlay's triangles: in pixels, their colour premultiplied (RGBA8, red in the low byte).
+	struct OverlayVertex
+	{
+		float x = 0, y = 0, u = 0, v = 0;
+		uint32_t color = 0;
+	};
+	struct OverlayDraw
+	{
+		const GpuImage* image = nullptr; // (none: the colour alone)
+		uint32_t first = 0, count = 0;
+		int32_t clip[4]{}; // x0, y0, x1, y1
+	};
+
+	// A picture of its own the renderer draws models into (a leader's head on the screens), and
+	// the overlay's picture of it.
+	struct OffscreenTarget
+	{
+		std::shared_ptr<GpuImage> color, depth;
+		uint32_t width = 0, height = 0;
+	};
+
+	// The light of a view: the direction it shines in, its colour, the ambient light.
+	// A light as Gamebryo's fixed-function pipeline has it: a point light (no falloff, as all
+	// the leaders' are), its diffuse colour times its dimmer.
+	struct PointLight
+	{
+		Vec3 position;
+		Vec3 color;
+	};
+
+	struct ViewLight
+	{
+		Vec3 direction{ -0.4f, -0.6f, -0.7f };
+		Vec3 color{ 0.85f, 0.82f, 0.75f };
+		Vec3 ambient{ 0.45f, 0.47f, 0.52f };
+	};
+
+	// Civ4Bloom.fx post-process parameters (retail defaults: min=0.65, factors=(0, 0.7, 3.16), mix=(1.8, 1.8, 2.0)).
+	struct BloomParams
+	{
+		Vec3 minThreshold{ 0.65f, 0.65f, 0.65f };
+		Vec3 factors{ 0.0f, 0.7f, 3.16f };
+		Vec3 colorChannelMix{ 1.8f, 1.8f, 2.0f };
+	};
+
+	class Renderer
+	{
+	public:
+		// window may be null for offscreen rendering.
+		Renderer(SDL_Window* window, uint32_t width, uint32_t height);
+		~Renderer();
+		Renderer(const Renderer&) = delete;
+		Renderer& operator=(const Renderer&) = delete;
+
+		void resize(uint32_t width, uint32_t height);
+		uint32_t width() const { return m_width; }
+		uint32_t height() const { return m_height; }
+
+		// Optional 256x256 separable Gaussian bloom post-process (Civ4Bloom.fx).
+		void setBloom(bool enabled) { m_bloomEnabled = enabled; }
+		bool bloomEnabled() const { return m_bloomEnabled; }
+		void setBloomParams(const BloomParams& params) { m_bloomParams = params; }
+		const BloomParams& bloomParams() const { return m_bloomParams; }
+
+		// Runtime bloom & MSAA controls shared across newly created and active Renderer instances
+		// (driven by CLI flags --bloom / --msaa and UserProfile graphic options in oc4core).
+		static void setRuntimeBloom(bool enabled);
+		static std::optional<bool> runtimeBloomOverride();
+		static void setRuntimeMsaaSamples(uint32_t samples);
+		static std::optional<uint32_t> runtimeMsaaOverride();
+		static void clearRuntimeOverrides();
+
+		// Pure policy helpers for resolving CLI flags, UserProfile options, and environment vars.
+		static bool resolveBloomSetting(std::optional<bool> cliOverride, bool effectsDisabled, std::optional<bool> profileBloom, bool envBloom);
+		static uint32_t resolveMsaaSetting(std::optional<uint32_t> cliOverride, int profileAntiAliasing, uint32_t envMsaa);
+		static SwapchainTransfer selectSwapchainTransfer(uint32_t srcW, uint32_t srcH, SDL_GPUTextureFormat srcFormat,
+			uint32_t dstW, uint32_t dstH, SDL_GPUTextureFormat dstFormat);
+
+		SDL_GPUTextureFormat swapchainFormat() const { return m_swapchainFormat; }
+		SDL_GPUSwapchainComposition swapchainComposition() const { return m_swapchainComposition; }
+		SDL_GPUPresentMode presentMode() const { return m_presentMode; }
+		bool swapchainConfigured() const { return m_swapchainConfigured; }
+
+		// Optional multisample anti-aliasing for the main 3D scene (1 or 4).
+		// Uses hardware tile-memory resolve (SDL_GPU_STOREOP_RESOLVE) on Metal.
+		uint32_t setMsaaSamples(uint32_t samples);
+		uint32_t msaaSamples() const { return m_msaaSamples; }
+		SDL_GPUSampleCount sampleCount() const { return m_sampleCount; }
+
+		// decalOverride replaces the model's decal maps (runtime civilization flags); its owner
+		// must keep the image alive while the uploaded model is used.
+		std::unique_ptr<GpuModel> upload(const scene::Model& model, const AssetResolver& assets, const AssetLocation& modelLocation,
+			const GpuImage* decalOverride = nullptr);
+
+		void beginFrame(const Camera& camera, Vec3 clearColor = { 0.18f, 0.22f, 0.27f });
+		// world / visible: one entry per model node (scene::Model::worldTransforms / visibility).
+		// materials: one per model draw item (animated), or empty for the static ones.
+		// onGround: the model's heights are over the terrain set with setGround (roads).
+		void draw(const GpuModel& model, std::span<const Affine> world, std::span<const uint8_t> visible,
+			std::span<const scene::Material> materials = {}, Vec3 teamColor = kDefaultTeamColor, bool onGround = false);
+		// Particles: camera-facing quads (six vertices each, in the world, their colour in the
+		// vertices') of a model's particle system in its material; drawn with the blended items.
+		void drawParticles(const GpuModel& model, size_t system, const scene::Material& material, std::vector<scene::Vertex>&& vertices);
+		// What draw lights the models with from now on: the units' own light (true; the original's
+		// Art/Terrain/Lights/UnitLight.nif, LIGHTING_UNITS) or the scene's (false, the default).
+		void setUnitLight(bool on) { m_unitLight = on; }
+		// Draws the blended items of this frame's instances, back to front, then the particles.
+		void endFrame();
+		// Draws now the blended items laid on the ground (rivers' water, roads) queued so far, back
+		// to front, so that what is drawn next (the sea's water) goes over them.
+		void drawGroundBlended();
+		// Draws models into a target of its own (made width x height), as a camera of its own
+		// sees them: viewProj is its view * projection (DirectXMath's row vectors, p * M), at eye;
+		// no ground, no fog. endView draws its blended items and goes back to the frame's own
+		// target and camera.
+		// (clearAlpha 0: on nothing, what is under the picture shows through; alphaTwice: its
+		// blended items cover it as the original's widgets' pictures do, their alpha counted twice,
+		// colour times alpha cubed over what is under it times 1 - alpha squared: a flag's fringe)
+		void beginView(OffscreenTarget& target, uint32_t width, uint32_t height, std::span<const float, 16> viewProj, Vec3 eye, const ViewLight& light,
+			Vec3 clearColor, float clearAlpha = 1.0f, bool alphaTwice = false);
+		void endView();
+		// In a view: what was drawn so far (its blended items too) becomes the backdrop of what
+		// comes next, which nothing of it hides (a leader in front of the scene behind him).
+		void viewLayer();
+		// What is drawn from now on without a shader of its own (fixed function: no leader
+		// shading) is lit by these lights, as Direct3D's fixed-function pipeline lights it (up to
+		// 8; the vertex normal as it is, back faces too), plus the ambient lights' sum; until
+		// clearFixedLights.
+		void setFixedLights(std::span<const PointLight> lights, Vec3 ambient);
+		void clearFixedLights();
+		const GpuImage* targetImage(OffscreenTarget& target) { return target.color.get(); }
+		void present();
+
+		static constexpr size_t kMaxBones = 128;
+
+		// BGRA8, alpha forced to 255.
+		std::vector<uint8_t> readback(uint32_t& width, uint32_t& height);
+
+		// The terrain's heights (R32Float, sample (i, j) at (i, j) * cellSize) for models drawn on the ground.
+		void setGround(const GpuImage* heights, float cellSize, uint32_t columns, uint32_t rows, float wrapWidth);
+		// The fog of war over the models, as the terrain shows it: the plots (RGBA16, bit 2 of
+		// alpha revealed, bit 3 visible) of plotSize; nullptr for none.
+		void setFog(const GpuImage* plots, float plotSize, uint32_t columns, uint32_t rows, bool wrapX, bool wrapY);
+
+		// Textures: subresources layer by layer, each layer's mips from the largest, rows tightly packed.
+		std::shared_ptr<GpuImage> createTexture(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, TextureFormat format,
+			std::span<const std::span<const uint8_t>> subresources);
+		// A BGRA picture made here (a flag's composed cloth) with its mips, each the mean of four
+		// texels of the one above, as a DDS file has them.
+		std::shared_ptr<GpuImage> createMipmapped(uint32_t width, uint32_t height, std::span<const uint8_t> bgra);
+		void updateTexture(GpuImage& image, uint32_t layer, uint32_t mip, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const void* pixels);
+		std::shared_ptr<GpuBuffer> createBuffer(SDL_GPUBufferUsageFlags usage, const void* data, uint32_t size);
+
+		// Pictures for the overlay: BGRA8 with premultiplied alpha, or a byte of coverage a pixel (the glyphs').
+		std::shared_ptr<GpuImage> createImage(uint32_t width, uint32_t height, bool coverage, const uint8_t* pixels);
+		void updateImage(GpuImage& image, uint32_t x, uint32_t y, uint32_t width, uint32_t height, const uint8_t* pixels)
+		{
+			updateTexture(image, 0, 0, x, y, width, height, pixels);
+		}
+		// Over the frame's colour, after endFrame.
+		void drawOverlay(std::span<const OverlayVertex> vertices, std::span<const OverlayDraw> draws);
+
+		// For other passes: the render pass on the current target (begun when needed), its formats.
+		SDL_GPUDevice* device() const { return m_device; }
+		SDL_GPUCommandBuffer* commands();
+		SDL_GPURenderPass* pass();
+		// Before a draw's sampler bindings. (SDL's D3D12 backend switches a full descriptor heap without
+		// rebinding the tables already set: the pass goes on in a new command buffer instead; true if it did.)
+		bool reserveSamplers(uint32_t count);
+		void bindPipeline(SDL_GPUGraphicsPipeline* p)
+		{
+			if (p != m_bound)
+				SDL_BindGPUGraphicsPipeline(pass(), m_bound = p);
+		}
+		SDL_GPUTextureFormat colorFormat() const { return SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM; }
+		SDL_GPUTextureFormat depthFormat() const { return m_depthFormat; }
+		// HLSL compiled for a stage (UNIFORMS defined as its space); throws with the compiler's message.
+		SDL_GPUShader* compile(std::string_view source, const char* name, const char* entry, SDL_GPUShaderStage stage, uint32_t samplers,
+			uint32_t storageBuffers, uint32_t uniformBuffers) const;
+		const Camera& camera() const { return m_camera; }
+		// The globe view: the map bent round a sphere centred under (x, y) of this radius (0: flat),
+		// wrapping every wrapWidth (0: not).
+		void setGlobe(float x, float y, float radius, float wrapWidth) { m_globe[0] = x, m_globe[1] = y, m_globe[2] = radius, m_globe[3] = wrapWidth; }
+		bool globe() const { return m_globe[2] > 0; }
+		// Row-major view-projection of the current frame (p_clip = M * p).
+		const float* viewProjection() const { return m_viewProj; }
+		// Cached by asset key; null when missing or unsupported (recorded in stats).
+		const GpuImage* texture(const AssetResolver& assets, const AssetLocation& location, RenderStats* stats = nullptr);
+		const GpuImage* texture(const AssetResolver& assets, const AssetLocation& model, const std::string& name, RenderStats* stats);
+		PassStats lastFramePassStats() const { return m_lastPassStats; }
+
+	private:
+		struct Target
+		{
+			SDL_GPUTexture* color = nullptr;
+			SDL_GPUTexture* depth = nullptr;
+			uint32_t width = 0, height = 0;
+		};
+		struct PipelineKey
+		{
+			int kind = 0; // 0 a model's, 1 the overlay's, 2 bloom post-process
+			bool blend = false;
+			int src = 0, dst = 0;
+			bool zTest = true, zWrite = true;
+			int cull = 0;
+			int sampleCount = 1; // SDL_GPUSampleCount
+			auto operator<=>(const PipelineKey&) const = default;
+		};
+
+		struct StagingSlice
+		{
+			SDL_GPUTransferBuffer* buffer = nullptr;
+			uint32_t offset = 0;
+			bool owned = false;
+		};
+		struct StagedTextureRect
+		{
+			SDL_GPUTexture* texture = nullptr;
+			uint32_t layer = 0, mip = 0, x = 0, y = 0, w = 0, h = 0;
+		};
+
+		void createTargets();
+		void createPipelines();
+		void applyBloom();
+		SDL_GPUGraphicsPipeline* pipeline(const PipelineKey& key);
+		SDL_GPUGraphicsPipeline* modelPipeline(const scene::Material& m, bool particles = false);
+		void endPass();
+		SDL_GPUCopyPass* uploadCopyPass();
+		void endUploadCopyPass();
+		void flushUploads();
+		void submitCommands();
+		void resetBatchState();
+		StagingSlice stageBytes(const void* data, uint32_t bytes);
+		uint32_t uploadDynamicBuffer(std::shared_ptr<GpuBuffer>& vb, uint32_t& cursor, const void* data, uint32_t bytes);
+		void beginTarget(const Target& target, const float* clearColor, bool clearDepth);
+		void pushFrameConstants();
+		void uploadFrameConstants();
+		void upload(SDL_GPUTexture* texture, uint32_t layer, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data,
+			uint32_t bytes);
+		void upload(SDL_GPUBuffer* buffer, uint32_t offset, const void* data, uint32_t bytes, bool cycle = false);
+		void drawMesh(const GpuModel::Mesh& mesh, const scene::Material& material, std::span<const Affine> world, Vec3 teamColor, bool onGround, bool unitLight);
+		void bindModelTextures(const GpuImage* base, const GpuImage* decal, const GpuImage* gloss, const GpuImage* glow,
+			const scene::Material& m, const GpuImage* const* leader, bool onGround = false);
+		SDL_GPUSampler* sampler(int clamp) const { return m_samplers[clamp]; }
+
+		SDL_Window* m_window = nullptr;
+		SDL_GPUDevice* m_device = nullptr;
+		uint32_t m_width = 0, m_height = 0;
+		SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
+		SDL_GPUTextureFormat m_swapchainFormat = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+		SDL_GPUSwapchainComposition m_swapchainComposition = SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
+		SDL_GPUPresentMode m_presentMode = SDL_GPU_PRESENTMODE_VSYNC;
+		bool m_swapchainConfigured = false;
+		std::shared_ptr<GpuImage> m_color, m_depth;
+		std::shared_ptr<GpuImage> m_msaaColor, m_msaaDepth;
+		uint32_t m_msaaSamples = 1;
+		SDL_GPUSampleCount m_sampleCount = SDL_GPU_SAMPLECOUNT_1;
+		bool m_sceneResolved = false;
+
+		bool m_bloomEnabled = false;
+		bool m_bloomApplied = false;
+		BloomParams m_bloomParams;
+		std::shared_ptr<GpuImage> m_bloomA, m_bloomB;
+
+		SDL_GPUCommandBuffer* m_cmd = nullptr;
+		uint32_t m_samplersUsed = 0; // (in m_cmd)
+		bool m_needsSamplerSplit = false;
+		SDL_GPUCommandBuffer* m_uploadCmd = nullptr;
+		SDL_GPUCopyPass* m_uploadCopyPass = nullptr;
+		SDL_GPUTransferBuffer* m_staging = nullptr;
+		uint32_t m_stagingSize = 0, m_stagingOffset = 0;
+		std::vector<StagedTextureRect> m_stagedTextureRects;
+		std::unordered_set<SDL_GPUTexture*> m_sampledTextures;
+		std::vector<std::shared_ptr<GpuBuffer>> m_retiredBuffers;
+		uint32_t m_particleVbOffset = 0, m_overlayVbOffset = 0;
+		PassStats m_passStats, m_lastPassStats;
+		SDL_GPURenderPass* m_pass = nullptr;
+		Target m_target;
+		bool m_clearColor = false, m_clearDepth = false;
+		float m_clear[4]{};
+		SDL_GPUGraphicsPipeline* m_bound = nullptr; // (the pass's)
+
+		SDL_GPUShader* m_vs = nullptr;
+		SDL_GPUShader* m_ps = nullptr;
+		SDL_GPUShader* m_overlayVs = nullptr;
+		SDL_GPUShader* m_overlayPs = nullptr;
+		SDL_GPUShader* m_bloomVs = nullptr;
+		SDL_GPUShader* m_bloomPs = nullptr;
+		std::map<PipelineKey, SDL_GPUGraphicsPipeline*> m_pipelines;
+		SDL_GPUSampler* m_samplers[4]{}; // by scene::TexClamp
+		SDL_GPUSampler* m_trilinearSamplers[4]{}; // the same without anisotropy
+		SDL_GPUSampler* m_linearClamp = nullptr;
+		std::shared_ptr<GpuImage> m_white, m_noHeights, m_noPlots;
+		const GpuImage* m_ground = nullptr;
+		float m_groundCell = 1, m_groundWrap = 0;
+		uint32_t m_groundColumns = 0, m_groundRows = 0;
+		const GpuImage* m_fog = nullptr;
+		float m_fogPlot = 0;
+		uint32_t m_fogColumns = 0, m_fogRows = 0, m_fogWrap = 0;
+		std::map<std::string, std::shared_ptr<GpuImage>> m_textures; // by asset key
+
+		Camera m_camera;
+		float m_frame[56]{}; // the frame constants pushed with each pass
+		float m_viewProj[16]{};
+		float m_globe[4]{};
+		bool m_inView = false;        // between beginView and endView
+		bool m_fixedLit = false;      // setFixedLights: m_fixedLights hold the lights
+		float m_fixedLights[8 * 4 * 2 + 4]{};
+		bool m_viewOnNothing = false; // ... a view on nothing: what is not blended covers it (alpha 1)
+		bool m_viewAlphaTwice = false; // ... its blended items' alpha counted twice (beginView)
+		bool m_unitLight = false;     // setUnitLight
+		Vec3 m_viewEye;
+
+		// Blended items of the current frame, drawn by endFrame.
+		struct Deferred
+		{
+			float distance;
+			const GpuModel::Mesh* mesh;
+			size_t world;    // into m_deferredWorlds
+			size_t material; // into m_deferredMaterials
+			Vec3 teamColor;
+			bool onGround;
+			bool unitLight;
+		};
+		std::vector<Deferred> m_deferred;
+		struct ParticleDraw
+		{
+			const GpuImage* texture = nullptr;
+			scene::Material material;
+			std::vector<scene::Vertex> vertices;
+		};
+		std::vector<ParticleDraw> m_particleDraws;
+		std::shared_ptr<GpuBuffer> m_particleVb, m_overlayVb;
+		std::vector<std::vector<Affine>> m_deferredWorlds;
+		std::vector<scene::Material> m_deferredMaterials;
+	};
+}

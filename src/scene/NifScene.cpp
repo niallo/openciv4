@@ -1,0 +1,881 @@
+#include "scene/NifScene.h"
+
+#include "nif/NifBlocks.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <format>
+
+namespace oc4::scene
+{
+	std::vector<Affine> Model::bindLocals() const
+	{
+		std::vector<Affine> out;
+		out.reserve(nodes.size());
+		for (const auto& n : nodes)
+			out.push_back(n.local);
+		return out;
+	}
+
+	Vec2 UvTransform::apply(Vec2 uv) const
+	{
+		if (!enabled)
+			return uv;
+		// Max's transform works in 3ds Max's texture space, where V goes up: the file's V
+		// flipped (a ship's damage atlas moves along U by +0.5 to its lightly damaged left half;
+		// a flag's medallions along V by -0.2 a row, up the strip from its empty bottom row).
+		const bool max = method == 1;
+		if (max)
+			uv.y = 1 - uv.y;
+		Vec2 p;
+		if (max)
+			p = { (uv.x - translation.x - center.x) * tiling.x, (uv.y - translation.y - center.y) * tiling.y };
+		else
+			p = { (uv.x - center.x) * tiling.x + translation.x, (uv.y - center.y) * tiling.y + translation.y };
+		if (rotation != 0)
+		{
+			const float c = std::cos(rotation), s = std::sin(rotation);
+			p = { p.x * c - p.y * s, p.x * s + p.y * c };
+		}
+		p = { p.x + center.x, p.y + center.y };
+		return max ? Vec2{ p.x, 1 - p.y } : p;
+	}
+
+	std::vector<uint8_t> Model::bindHidden() const
+	{
+		std::vector<uint8_t> out;
+		out.reserve(nodes.size());
+		for (const auto& n : nodes)
+			out.push_back(n.hidden ? 1 : 0);
+		return out;
+	}
+
+	namespace
+	{
+		Mat33 matFromColumns(Vec3 x, Vec3 y, Vec3 z)
+		{
+			Mat33 m;
+			m.m[0] = { x.x, y.x, z.x };
+			m.m[1] = { x.y, y.y, z.y };
+			m.m[2] = { x.z, y.z, z.z };
+			return m;
+		}
+
+		Vec3 column(const Mat33& m, int c)
+		{
+			return { m.m[0][c], m.m[1][c], m.m[2][c] };
+		}
+
+		Mat33 orientBillboard(BillboardMode mode, const Affine& world, const CameraView& camera, Vec3 camFwd, Vec3 camRight, Vec3 camUp)
+		{
+			switch (mode)
+			{
+			case BillboardMode::RigidFaceCamera:
+				return matFromColumns(camRight, camUp, camFwd * -1.0f);
+			case BillboardMode::AlwaysFaceCamera:
+			{
+				const Vec3 z = camFwd * -1.0f;
+				const Vec3 nodeUp = column(world.rotation, 1);
+				Vec3 x = cross(nodeUp, z);
+				x = length(x) > 1e-6f ? normalize(x) : camRight;
+				const Vec3 y = cross(z, x);
+				return matFromColumns(x, y, z);
+			}
+			case BillboardMode::RotateAboutUp:
+			{
+				const Vec3 y = normalize(column(world.rotation, 1));
+				const Vec3 toCam = camera.position - world.translation;
+				Vec3 z = toCam - y * dot(toCam, y);
+				if (length(z) <= 1e-6f)
+				{
+					const Vec3 negFwd = camFwd * -1.0f;
+					z = negFwd - y * dot(negFwd, y);
+				}
+				if (length(z) <= 1e-6f)
+					return world.rotation;
+				z = normalize(z);
+				const Vec3 x = normalize(cross(y, z));
+				return matFromColumns(x, y, z);
+			}
+			case BillboardMode::AlwaysFaceCenter:
+			{
+				const Vec3 toCam = camera.position - world.translation;
+				const Vec3 z = length(toCam) > 1e-6f ? normalize(toCam) : (camFwd * -1.0f);
+				const Vec3 nodeUp = column(world.rotation, 1);
+				Vec3 x = cross(nodeUp, z);
+				if (length(x) <= 1e-6f)
+					x = cross(camUp, z);
+				x = length(x) > 1e-6f ? normalize(x) : camRight;
+				const Vec3 y = cross(z, x);
+				return matFromColumns(x, y, z);
+			}
+			case BillboardMode::RigidFaceCenter:
+			{
+				const Vec3 toCam = camera.position - world.translation;
+				const Vec3 z = length(toCam) > 1e-6f ? normalize(toCam) : (camFwd * -1.0f);
+				Vec3 x = cross(camUp, z);
+				x = length(x) > 1e-6f ? normalize(x) : camRight;
+				const Vec3 y = cross(z, x);
+				return matFromColumns(x, y, z);
+			}
+			default:
+				return world.rotation;
+			}
+		}
+	}
+
+	bool DrawItem::evaluateMorphs(std::span<const float> weights, std::vector<Vec3>& outPositions) const
+	{
+		if (morphTargets.empty())
+			return false;
+		const size_t n = vertices.size();
+		outPositions.resize(n);
+		if (morphRelative)
+		{
+			const auto& base = morphTargets[0].deltas;
+			if (base.size() == n)
+			{
+				for (size_t i = 0; i < n; ++i)
+					outPositions[i] = base[i];
+			}
+			else
+			{
+				for (size_t i = 0; i < n; ++i)
+					outPositions[i] = vertices[i].position;
+			}
+			const size_t count = std::min(morphTargets.size(), weights.size());
+			for (size_t t = 1; t < count; ++t)
+			{
+				const float w = weights[t];
+				const auto& d = morphTargets[t].deltas;
+				if (w == 0.0f || d.size() != n)
+					continue;
+				for (size_t i = 0; i < n; ++i)
+					outPositions[i] += d[i] * w;
+			}
+		}
+		else
+		{
+			for (size_t i = 0; i < n; ++i)
+				outPositions[i] = {};
+			const size_t count = std::min(morphTargets.size(), weights.size());
+			bool any = false;
+			for (size_t t = 0; t < count; ++t)
+			{
+				const float w = weights[t];
+				const auto& d = morphTargets[t].deltas;
+				if (w == 0.0f || d.size() != n)
+					continue;
+				any = true;
+				for (size_t i = 0; i < n; ++i)
+					outPositions[i] += d[i] * w;
+			}
+			if (!any)
+				for (size_t i = 0; i < n; ++i)
+					outPositions[i] = vertices[i].position;
+		}
+		return true;
+	}
+
+	std::vector<uint8_t> Model::visibility(std::span<const uint8_t> hidden) const
+	{
+		std::vector<uint8_t> eff(hidden.begin(), hidden.end());
+		eff.resize(nodes.size(), 0);
+		for (const auto& lod : lodNodes)
+		{
+			if (lod.children.empty())
+				continue;
+			const int active = lod.defaultChild < lod.children.size() ? lod.children[lod.defaultChild] : lod.children.front();
+			for (const int child : lod.children)
+				if (child != active && child >= 0 && size_t(child) < eff.size())
+					eff[size_t(child)] = 1;
+		}
+		std::vector<uint8_t> visible(nodes.size());
+		for (size_t i = 0; i < nodes.size(); ++i)
+			visible[i] = !eff[i] && (nodes[i].parent < 0 || visible[size_t(nodes[i].parent)]);
+		return visible;
+	}
+
+	std::vector<uint8_t> Model::visibility(std::span<const uint8_t> hidden, std::span<const Affine> world, const CameraView& camera) const
+	{
+		std::vector<uint8_t> eff(hidden.begin(), hidden.end());
+		eff.resize(nodes.size(), 0);
+		const float fwdLen = length(camera.forward);
+		const Vec3 camFwd = fwdLen > 1e-6f ? camera.forward * (1.0f / fwdLen) : Vec3{};
+		for (const auto& lod : lodNodes)
+		{
+			if (lod.children.empty() || lod.node < 0 || size_t(lod.node) >= world.size())
+				continue;
+			int active = -1;
+			if (lod.levels.empty())
+				active = lod.defaultChild < lod.children.size() ? lod.children[lod.defaultChild] : lod.children.front();
+			else
+			{
+				const Affine& w = world[size_t(lod.node)];
+				const Vec3 worldCenter = w.point(lod.center);
+				const Vec3 diff = worldCenter - camera.position;
+				const float dist = fwdLen > 1e-6f ? std::abs(dot(diff, camFwd)) : length(diff);
+				const float scale = std::abs(w.scale) > 1e-6f ? std::abs(w.scale) : 1.0f;
+				for (const auto& lvl : lod.levels)
+				{
+					if (dist >= lvl.nearDist * scale && dist < lvl.farDist * scale)
+					{
+						active = lvl.childNode;
+						break;
+					}
+				}
+			}
+			for (const int child : lod.children)
+				if (child != active && child >= 0 && size_t(child) < eff.size())
+					eff[size_t(child)] = 1;
+		}
+		std::vector<uint8_t> visible(nodes.size());
+		for (size_t i = 0; i < nodes.size(); ++i)
+			visible[i] = !eff[i] && (nodes[i].parent < 0 || visible[size_t(nodes[i].parent)]);
+		return visible;
+	}
+
+	std::vector<Affine> Model::worldTransforms(std::span<const Affine> locals) const
+	{
+		std::vector<Affine> world(nodes.size());
+		for (size_t i = 0; i < nodes.size(); ++i)
+			world[i] = nodes[i].parent < 0 ? locals[i] : world[size_t(nodes[i].parent)] * locals[i];
+		return world;
+	}
+
+	std::vector<Affine> Model::worldTransforms(std::span<const Affine> locals, const CameraView& camera) const
+	{
+		const Vec3 camFwd = normalize(camera.forward);
+		Vec3 camRight = cross(camFwd, camera.up);
+		if (length(camRight) <= 1e-6f)
+		{
+			const Vec3 fallback = std::abs(camFwd.z) < 0.9f ? Vec3{ 0, 0, 1 } : Vec3{ 1, 0, 0 };
+			camRight = cross(camFwd, fallback);
+		}
+		camRight = normalize(camRight);
+		const Vec3 camUp = cross(camRight, camFwd);
+
+		std::vector<Affine> world(nodes.size());
+		for (size_t i = 0; i < nodes.size(); ++i)
+		{
+			Affine w = nodes[i].parent < 0 ? locals[i] : world[size_t(nodes[i].parent)] * locals[i];
+			if (nodes[i].billboard != BillboardMode::None)
+				w.rotation = orientBillboard(nodes[i].billboard, w, camera, camFwd, camRight, camUp);
+			world[i] = w;
+		}
+		return world;
+	}
+
+	int Model::findNode(std::string_view name) const
+	{
+		// Exporters write duplicate names as "name@#N" into the NIF itself, so try the exact name first.
+		if (const auto it = nodesByName.find(std::string(name)); it != nodesByName.end())
+			return it->second.front();
+		const size_t at = name.rfind("@#");
+		if (at == std::string_view::npos)
+			return -1;
+		size_t index = 0;
+		std::from_chars(name.data() + at + 2, name.data() + name.size(), index);
+		const auto it = nodesByName.find(std::string(name.substr(0, at)));
+		if (it == nodesByName.end() || index >= it->second.size())
+			return -1;
+		return it->second[index];
+	}
+
+	namespace
+	{
+		using namespace nif;
+
+		uint8_t toByte(float v) { return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); }
+
+		uint32_t packColor(const Color4& c)
+		{
+			return uint32_t(toByte(c.r)) | (uint32_t(toByte(c.g)) << 8) | (uint32_t(toByte(c.b)) << 16) | (uint32_t(toByte(c.a)) << 24);
+		}
+
+		Affine toAffine(const Transform& t) { return { t.rotation, t.translation, t.scale }; }
+
+		scene::UvTransform toUv(const TexDesc& d)
+		{
+			scene::UvTransform t;
+			t.enabled = d.hasTransform;
+			t.translation = d.translation;
+			t.tiling = d.tiling;
+			t.rotation = d.rotation;
+			t.center = d.center;
+			t.method = d.transformMethod;
+			return t;
+		}
+
+		// Properties are inherited down the graph; a child's property replaces the
+		// parent's property of the same type.
+		struct PropertyState
+		{
+			const NiMaterialProperty* material = nullptr;
+			const NiTexturingProperty* texturing = nullptr;
+			const NiAlphaProperty* alpha = nullptr;
+			const NiVertexColorProperty* vertexColor = nullptr;
+			const NiZBufferProperty* zbuffer = nullptr;
+			const NiStencilProperty* stencil = nullptr;
+			const NiFlagProperty* specular = nullptr;
+			int materialOwner = -1, texturingOwner = -1;
+			bool contour = false; // under (or on) an object marked "ContourGeometry..."
+
+			void apply(const File& f, const std::vector<Ref>& props, int node)
+			{
+				for (const Ref ref : props)
+				{
+					if (assign(f, ref, material))
+						materialOwner = node;
+					else if (assign(f, ref, texturing))
+						texturingOwner = node;
+					else if (const auto* flag = f.get<NiFlagProperty>(ref); flag && f.typeOf(ref) == "NiSpecularProperty")
+						specular = flag;
+					else
+						assign(f, ref, alpha) || assign(f, ref, vertexColor) || assign(f, ref, zbuffer) || assign(f, ref, stencil);
+				}
+			}
+
+			template <class T>
+			static bool assign(const File& f, Ref ref, const T*& slot)
+			{
+				if (const auto* p = f.get<T>(ref))
+				{
+					slot = p;
+					return true;
+				}
+				return false;
+			}
+		};
+
+		class Builder
+		{
+		public:
+			explicit Builder(const File& f) : m_file(f) {}
+
+			Model run()
+			{
+				for (const Ref root : m_file.roots)
+					addNodes(root, -1);
+				m_bindWorld = m_model.worldTransforms(m_model.bindLocals());
+				for (const Ref root : m_file.roots)
+					visit(root, PropertyState{});
+				const auto visible = m_model.visibility(m_model.bindHidden());
+				for (const auto& item : m_model.items)
+					if (!item.bindBounds.empty() && visible[size_t(item.node)])
+					{
+						m_model.bounds.add(item.bindBounds.min);
+						m_model.bounds.add(item.bindBounds.max);
+					}
+				return std::move(m_model);
+			}
+
+		private:
+			// Every NiAVObject becomes a node so bones, attachment points and
+			// geometry can all be animated by name.
+			void addNodes(Ref ref, int parent)
+			{
+				const auto* obj = m_file.get<NiAVObject>(ref);
+				if (!obj || m_nodeOf.contains(ref))
+					return;
+				const int index = int(m_model.nodes.size());
+				BillboardMode bbMode = BillboardMode::None;
+				if (const auto* bb = dynamic_cast<const NiBillboardNode*>(obj))
+				{
+					switch (bb->billboardMode & 0x7)
+					{
+					case 0: bbMode = BillboardMode::AlwaysFaceCamera; break;
+					case 1: bbMode = BillboardMode::RotateAboutUp; break;
+					case 2: bbMode = BillboardMode::RigidFaceCamera; break;
+					case 3: bbMode = BillboardMode::AlwaysFaceCenter; break;
+					case 4: bbMode = BillboardMode::RigidFaceCenter; break;
+					default: bbMode = BillboardMode::AlwaysFaceCamera; break;
+					}
+				}
+				m_model.nodes.push_back({ obj->name, parent, { obj->rotation, obj->translation, obj->scale }, obj->hidden(), ref, bbMode });
+				m_model.nodesByName[obj->name].push_back(index);
+				m_nodeOf[ref] = index;
+				if (const auto* node = dynamic_cast<const NiNode*>(obj))
+				{
+					for (const Ref child : node->children)
+						addNodes(child, index);
+					if (const auto* lod = dynamic_cast<const NiLODNode*>(obj))
+					{
+						LodNode entry;
+						entry.node = index;
+						entry.defaultChild = lod->activeIndex;
+						for (const Ref child : node->children)
+							if (const auto it = m_nodeOf.find(child); it != m_nodeOf.end())
+								entry.children.push_back(it->second);
+						const std::vector<std::pair<float, float>>* ranges = nullptr;
+						if (const auto* rd = m_file.get<NiRangeLODData>(lod->lodData))
+						{
+							entry.center = rd->center;
+							ranges = &rd->ranges;
+						}
+						else if (!lod->lodRanges.empty())
+						{
+							entry.center = lod->lodCenter;
+							ranges = &lod->lodRanges;
+						}
+						if (ranges)
+						{
+							const size_t count = std::min(entry.children.size(), ranges->size());
+							entry.levels.reserve(count);
+							for (size_t k = 0; k < count; ++k)
+								entry.levels.push_back({ entry.children[k], (*ranges)[k].first, (*ranges)[k].second });
+						}
+						if (!entry.children.empty())
+							m_model.lodNodes.push_back(std::move(entry));
+					}
+				}
+			}
+
+			// Hidden subtrees are built too: visibility controllers can reveal them.
+			void visit(Ref ref, PropertyState props)
+			{
+				const auto* obj = m_file.get<NiAVObject>(ref);
+				if (!obj)
+					return;
+				if (obj->hidden())
+					++m_model.hiddenNodes;
+				props.apply(m_file, obj->properties, m_nodeOf.at(ref));
+				for (const Ref e : obj->extraData)
+					if (const auto* s = m_file.get<NiStringExtraData>(e); s && s->value.starts_with("ContourGeometry"))
+						props.contour = true;
+
+				if (const auto* ps = dynamic_cast<const NiParticleSystem*>(obj))
+				{
+					++m_model.particleSystems;
+					addParticles(ref, *ps, props);
+					return;
+				}
+				if (const auto* geom = dynamic_cast<const NiGeometry*>(obj))
+				{
+					// (the shape a building clears the forest under, "CutTree": the engine's, never drawn)
+					for (const Ref e : obj->extraData)
+						if (const auto* s = m_file.get<NiStringExtraData>(e); s && s->value.starts_with("CutTree"))
+							return;
+					addGeometry(ref, *geom, props);
+					return;
+				}
+				if (const auto* node = dynamic_cast<const NiNode*>(obj))
+					for (const Ref child : node->children)
+						visit(child, props);
+			}
+
+			// A particle system: its emitter, modifiers and emitter controller (their fields in the
+			// order NifBlocks reads them: a modifier's order and active first).
+			void addParticles(Ref ref, const NiParticleSystem& ps, const PropertyState& props)
+			{
+				ParticleSystem p;
+				p.nodeName = ps.name;
+				p.node = m_nodeOf.at(ref);
+				uint32_t uvSet = 0;
+				p.material = makeMaterial(ps, props, uvSet);
+				p.worldSpace = ps.worldSpace;
+				if (const auto* data = m_file.get<NiPSysData>(ps.data))
+					p.maxParticles = std::clamp<size_t>(data->numVertices, 1, 2000);
+				const auto node = [&](Ref r) {
+					const auto it = m_nodeOf.find(r);
+					return it == m_nodeOf.end() ? -1 : it->second;
+				};
+				bool hasEmitter = false;
+				for (const Ref mref : ps.modifiers)
+				{
+					const auto* o = m_file.get<NiPSysObject>(mref);
+					if (!o || mref < 0)
+						continue;
+					const std::string& type = m_file.typeOf(mref);
+					const auto& v = o->params;
+					const auto at = [&](size_t i) { return i < v.size() ? v[i] : 0.0f; };
+					const bool active = at(1) != 0;
+					if (!active)
+						continue;
+					if (type == "NiPSysBoxEmitter" || type == "NiPSysSphereEmitter" || type == "NiPSysCylinderEmitter")
+					{
+						hasEmitter = true;
+						p.shape = type == "NiPSysBoxEmitter" ? ParticleSystem::Shape::Box
+							: type == "NiPSysSphereEmitter" ? ParticleSystem::Shape::Sphere : ParticleSystem::Shape::Cylinder;
+						p.speed = at(2), p.speedVariation = at(3);
+						p.declination = at(4), p.declinationVariation = at(5);
+						p.planarAngle = at(6), p.planarAngleVariation = at(7);
+						p.color = { at(8), at(9), at(10), at(11) };
+						p.radius = at(12), p.radiusVariation = at(13);
+						p.lifeSpan = at(14), p.lifeSpanVariation = at(15);
+						p.size = { at(16), at(17), at(18) };
+						p.emitterNode = o->refs.size() > 1 ? node(o->refs[1]) : -1;
+					}
+					else if (type == "NiPSysGrowFadeModifier")
+						p.growTime = at(2), p.fadeTime = at(4);
+					else if (type == "NiPSysColorModifier")
+					{
+						if (o->refs.size() > 1)
+							if (const auto* c = m_file.get<NiColorData>(o->refs[1]))
+								p.colorKeys = c->data;
+					}
+					else if (type == "NiPSysRotationModifier")
+					{
+						p.spins = true;
+						p.spinSpeed = at(2), p.spinSpeedVariation = at(3), p.spinAngle = at(4), p.spinAngleVariation = at(5);
+						p.spinRandomSign = at(6) != 0;
+					}
+					else if (type == "NiPSysGravityModifier")
+					{
+						ParticleSystem::Gravity g;
+						g.node = o->refs.size() > 1 ? node(o->refs[1]) : -1;
+						g.axis = { at(2), at(3), at(4) };
+						g.decay = at(5), g.strength = at(6);
+						g.point = at(7) == 1;
+						p.gravity.push_back(g);
+					}
+				}
+				if (!hasEmitter)
+					return; // (a mesh emitter, or none: not drawn)
+				// The emitter controller among the system's controllers: how many are born, when.
+				for (Ref c = ps.controller; c >= 0;)
+				{
+					const auto* o = m_file.get<NiPSysObject>(c);
+					if (!o)
+						break;
+					if (m_file.typeOf(c) == "NiPSysEmitterCtlr")
+					{
+						p.start = o->startTime, p.stop = o->stopTime, p.frequency = o->frequency > 0 ? o->frequency : 1;
+						p.loop = ((o->flags >> 1) & 3) != 2; // (cycle: loop, reverse; clamp)
+						if (!o->refs.empty())
+							if (const auto* fi = m_file.get<NiFloatInterpolator>(o->refs[0]))
+							{
+								p.birthRate = std::isfinite(fi->value) && std::abs(fi->value) < 1e30f ? fi->value : 0.0f;
+								if (const auto* d = m_file.get<NiFloatData>(fi->data))
+									p.birthRateKeys = d->data;
+							}
+						if (o->refs.size() > 1)
+							if (const auto* bi = m_file.get<NiBoolInterpolator>(o->refs[1]))
+								if (const auto* d = m_file.get<NiBoolData>(bi->data))
+									p.activeKeys = d->data;
+						// (older files: the rate's and the on/off keys in its data, NiPSysEmitterCtlrData)
+						if (o->refs.size() > 1 && o->refs[1] >= 0 && m_file.typeOf(o->refs[1]) == "NiPSysEmitterCtlrData")
+							if (const auto* d = m_file.get<NiPSysObject>(o->refs[1]))
+							{
+								const auto& v = d->params;
+								size_t i = 0;
+								const auto next = [&] { return i < v.size() ? v[i++] : 0.0f; };
+								for (size_t n = size_t(next()); n > 0 && i + 1 < v.size(); --n)
+								{
+									nif::Key<float> k;
+									k.time = next(), k.value = next();
+									p.birthRateKeys.keys.push_back(k);
+								}
+								p.birthRateKeys.interpolation = nif::KeyType::Linear;
+								for (size_t n = size_t(next()); n > 0 && i + 1 < v.size(); --n)
+								{
+									nif::Key<uint8_t> k;
+									k.time = next(), k.value = next() != 0;
+									p.activeKeys.keys.push_back(k);
+								}
+							}
+					}
+					c = o->nextController;
+				}
+				m_model.particles.push_back(std::move(p));
+			}
+
+			// A texture by its name: an external one, or an internal one by the name it has (the
+			// leaderheads' are in their NIFs and beside them).
+			static bool named(const NiSourceTexture& src) { return !src.fileName.empty(); }
+
+			// A forest piece: its text holds "OFFSETCOUNT = n", and the red of its vertices' colour
+			// numbers its trees (that text's "OFFSETi = x,y" lines are not always in that order).
+			const NiStringExtraData* treeText(const NiGeometry& geom) const
+			{
+				for (const Ref e : geom.extraData)
+					if (const auto* s = m_file.get<NiStringExtraData>(e); s && s->value.contains("OFFSETCOUNT"))
+						return s;
+				return nullptr;
+			}
+
+			// Where each tree of a forest piece stands: the middle of its vertices (tree i at
+			// [i - 1], the first 32; none: not a number).
+			static std::vector<Vec2> treePositions(const std::vector<Vertex>& vertices)
+			{
+				std::array<double, 32> x{}, y{}, n{};
+				for (const Vertex& v : vertices)
+					if (const uint32_t tree = v.color & 0xFF; tree >= 1 && tree <= 32)
+					{
+						x[tree - 1] += v.position.x;
+						y[tree - 1] += v.position.y;
+						n[tree - 1] += 1;
+					}
+				std::vector<Vec2> trees;
+				for (size_t t = 0; t < 32; ++t)
+					if (n[t] > 0)
+					{
+						trees.resize(t + 1, Vec2{ std::nanf(""), std::nanf("") });
+						trees[t] = { float(x[t] / n[t]), float(y[t] / n[t]) };
+					}
+				return trees;
+			}
+
+			Material makeMaterial(const NiGeometry& geom, const PropertyState& p, uint32_t& uvSet)
+			{
+				Material m;
+				m.shaderName = geom.shaderName;
+				if (p.material)
+				{
+					m.ambient = p.material->ambient;
+					m.diffuse = p.material->diffuse;
+					m.emissive = p.material->emissive;
+					m.glossiness = p.material->glossiness;
+					m.alpha = p.material->alpha;
+					if (p.specular && (p.specular->flags & 1u))
+						m.specular = p.material->specular;
+				}
+				// Civ4 mech units (TCiv4Mech* shaders) have no base map: the colour
+				// texture sits in the detail slot.
+				const size_t baseSlot = p.texturing && !p.texturing->maps[kTexBase] && p.texturing->maps[kTexDetail] ? kTexDetail : kTexBase;
+				if (p.texturing && p.texturing->maps[baseSlot])
+				{
+					const TexDesc& baseDesc = *p.texturing->maps[baseSlot];
+					uvSet = baseDesc.uvSet;
+					m.baseSlot = baseSlot;
+					m.baseUv = toUv(baseDesc);
+					m.baseClamp = static_cast<TexClamp>(std::min<uint32_t>(baseDesc.clampMode, 3));
+					m.baseFilter = baseDesc.filterMode;
+					if (const auto* src = m_file.get<NiSourceTexture>(baseDesc.source); src && named(*src))
+					{
+						m.baseTexture = src->fileName;
+						std::string lower = src->fileName;
+						for (char& c : lower)
+							c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+						m.baseIsTeamColor = lower.starts_with("teamcolor");
+					}
+				}
+				if (p.texturing && p.texturing->maps[kTexDecal0])
+				{
+					const TexDesc& decal = *p.texturing->maps[kTexDecal0];
+					if (const auto* src = m_file.get<NiSourceTexture>(decal.source); src && named(*src))
+					{
+						m.decalTexture = src->fileName;
+						m.decalUv = toUv(decal);
+						m.decalClamp = static_cast<TexClamp>(std::min<uint32_t>(decal.clampMode, 3));
+					}
+				}
+				if (p.texturing && p.texturing->maps[kTexGloss])
+				{
+					const TexDesc& gloss = *p.texturing->maps[kTexGloss];
+					if (const auto* src = m_file.get<NiSourceTexture>(gloss.source); src && named(*src))
+					{
+						m.glossTexture = src->fileName;
+						m.glossUv = toUv(gloss);
+						m.glossClamp = static_cast<TexClamp>(std::min<uint32_t>(gloss.clampMode, 3));
+					}
+				}
+				if (p.texturing && p.texturing->maps[kTexGlow])
+				{
+					const TexDesc& glow = *p.texturing->maps[kTexGlow];
+					if (const auto* src = m_file.get<NiSourceTexture>(glow.source); src && named(*src))
+					{
+						m.glowTexture = src->fileName;
+						m.glowUv = toUv(glow);
+						m.glowClamp = static_cast<TexClamp>(std::min<uint32_t>(glow.clampMode, 3));
+					}
+				}
+				if (p.texturing && m.shaderName.starts_with("TLeaderheadShader"))
+					for (size_t s = 0; s < p.texturing->shaderMaps.size() && s < 4; ++s)
+						if (const auto& sm = p.texturing->shaderMaps[s]; sm.map)
+							if (const auto* src = m_file.get<NiSourceTexture>(sm.map->source); src && named(*src))
+								(s == 0 ? m.envMap : s == 1 ? m.normalMap : s == 2 ? m.specularMap : m.envMask) = src->fileName;
+				if (p.alpha)
+				{
+					m.alphaBlend = p.alpha->blendEnabled();
+					m.srcBlend = static_cast<Blend>(std::min<uint32_t>(p.alpha->srcBlend(), 10));
+					m.dstBlend = static_cast<Blend>(std::min<uint32_t>(p.alpha->dstBlend(), 10));
+					m.alphaTest = p.alpha->testEnabled();
+					m.alphaFunc = static_cast<Compare>(p.alpha->testFunc());
+					m.alphaRef = p.alpha->threshold;
+					m.alphaNoSorter = p.alpha->noSorter();
+				}
+				// A forest piece numbers each tree's vertices in the red of their colour (green and
+				// blue 1): no colour, the game's trees keep the texture's own.
+				if (p.vertexColor && !treeText(geom))
+				{
+					m.vertexColorMode = p.vertexColor->vertexMode;
+					m.lightingMode = p.vertexColor->lightingMode;
+				}
+				if (p.zbuffer)
+				{
+					m.zTest = p.zbuffer->testEnabled();
+					m.zWrite = p.zbuffer->writeEnabled();
+				}
+				// An additive layer (One, One: the rivers' rapids, glows) only adds light, in any
+				// order: its depth would hide what is drawn under it after it (a river's water, the
+				// sea at its mouth), as the blended meshes go by their distance from the eye.
+				if (m.alphaBlend && m.srcBlend == Blend::One && m.dstBlend == Blend::One)
+					m.zWrite = false;
+				if (p.stencil)
+					m.cull = p.stencil->drawMode == 3 ? Cull::None : p.stencil->drawMode == 2 ? Cull::Front : Cull::Back;
+				// The leaders' shaders (TLeaderheadShader*) set their own state, whatever the
+				// properties say (Civ4LeaderheadShader.fx's pass): every mesh blended by its colour
+				// map's alpha (SrcAlpha, InvSrcAlpha), no alpha test, depth tested and written (Pacal's
+				// face has the property's "no depth writes", and drawn so its lips and teeth showed
+				// through it). Their skin's alpha is 1; brows, beards and fringes fade into it (Zara
+				// Yaqob's "zara_hair", Louis XIV's "hair_jobber"). Which order they go in is still the
+				// alpha property's: as the model has them (its "no sorter", or none), or sorted by
+				// distance with the rest.
+				if (m.shaderName.starts_with("TLeaderheadShader"))
+				{
+					m.blendUnsorted = !(m.alphaBlend && !p.alpha->noSorter());
+					m.alphaBlend = true;
+					m.srcBlend = Blend::SrcAlpha;
+					m.dstBlend = Blend::InvSrcAlpha;
+					m.alphaTest = false;
+					m.zTest = m.zWrite = true;
+					m.blendWritesDepth = true;
+				}
+				return m;
+			}
+
+			// Keeps the four strongest influences per vertex, renormalised to 255.
+			static void packWeights(Vertex& v, std::span<const std::pair<float, uint8_t>> influences)
+			{
+				std::array<std::pair<float, uint8_t>, 4> top{};
+				for (const auto& inf : influences)
+				{
+					auto weakest = std::ranges::min_element(top, {}, &std::pair<float, uint8_t>::first);
+					if (inf.first > weakest->first)
+						*weakest = inf;
+				}
+				float sum = 0;
+				for (const auto& t : top)
+					sum += t.first;
+				if (sum <= 0)
+					return;
+				int total = 0;
+				for (int i = 0; i < 4; ++i)
+				{
+					v.bones[i] = top[i].second;
+					v.weights[i] = static_cast<uint8_t>(std::lround(top[i].first / sum * 255.0f));
+					total += v.weights[i];
+				}
+				// Put rounding error on the strongest influence so weights sum to 255.
+				auto strongest = std::max_element(v.weights, v.weights + 4);
+				*strongest = static_cast<uint8_t>(*strongest + (255 - total));
+			}
+
+			void addGeometry(Ref ref, const NiGeometry& geom, const PropertyState& props)
+			{
+				const auto* data = m_file.get<NiTriBasedGeomData>(geom.data);
+				if (!data || data->vertices.empty())
+					return;
+
+				DrawItem item;
+				item.nodeName = geom.name;
+				item.node = m_nodeOf.at(ref);
+				uint32_t uvSet = 0;
+				item.material = makeMaterial(geom, props, uvSet);
+				item.materialOwner = props.materialOwner;
+				item.texturingOwner = props.texturingOwner;
+				item.contour = props.contour;
+
+				const size_t n = data->vertices.size();
+				item.vertices.resize(n);
+				const std::vector<Vec2>* uvs = data->uvSets.empty() ? nullptr : &data->uvSets[std::min<size_t>(uvSet, data->uvSets.size() - 1)];
+				for (size_t i = 0; i < n; ++i)
+				{
+					Vertex& v = item.vertices[i];
+					v.position = data->vertices[i];
+					v.normal = data->normals.empty() ? Vec3{ 0, 0, 1 } : normalize(data->normals[i]);
+					if (uvs)
+						v.uv = (*uvs)[i]; // map transforms are applied at draw time (they animate)
+					if (!data->colors.empty())
+						v.color = packColor(data->colors[i]);
+				}
+
+				const auto* skin = m_file.get<NiSkinInstance>(geom.skinInstance);
+				const auto* skinData = skin ? m_file.get<NiSkinData>(skin->data) : nullptr;
+				if (skin && skinData && skinData->bones.size() == skin->bones.size() && skin->bones.size() <= 255)
+				{
+					std::vector<std::vector<std::pair<float, uint8_t>>> influences(n);
+					for (size_t b = 0; b < skin->bones.size(); ++b)
+					{
+						const auto it = m_nodeOf.find(skin->bones[b]);
+						item.bones.push_back(it == m_nodeOf.end() ? item.node : it->second);
+						item.skinToBone.push_back(toAffine(skinData->bones[b].skinTransform));
+						for (const auto& w : skinData->bones[b].weights)
+							if (w.vertex < n && w.weight > 0)
+								influences[w.vertex].push_back({ w.weight, uint8_t(b) });
+					}
+					item.skinned = true;
+					for (size_t i = 0; i < n; ++i)
+					{
+						if (influences[i].empty())
+							influences[i].push_back({ 1.0f, uint8_t(0) }); // unweighted: follow the first bone
+						packWeights(item.vertices[i], influences[i]);
+					}
+				}
+
+				for (const Triangle& t : data->triangleList())
+					if (t[0] < n && t[1] < n && t[2] < n)
+						item.indices.insert(item.indices.end(), { t[0], t[1], t[2] });
+				if (item.indices.empty())
+					return;
+
+				// Bind-pose bounds for framing the camera.
+				for (const Vertex& v : item.vertices)
+				{
+					if (!item.skinned)
+					{
+						item.bindBounds.add(m_bindWorld[size_t(item.node)].point(v.position));
+						continue;
+					}
+					Vec3 p;
+					for (int i = 0; i < 4; ++i)
+						if (v.weights[i])
+						{
+							const Affine m = m_bindWorld[size_t(item.bones[v.bones[i]])] * item.skinToBone[v.bones[i]];
+							p += m.point(v.position) * (v.weights[i] / 255.0f);
+						}
+					item.bindBounds.add(p);
+				}
+				if (treeText(geom))
+					item.trees = treePositions(item.vertices);
+
+				for (Ref c = geom.controller, guard = 0; c != kNoRef && guard < 64; ++guard)
+				{
+					const auto* tc = m_file.get<NiTimeController>(c);
+					if (!tc)
+						break;
+					if (const auto* mc = dynamic_cast<const NiGeomMorpherController*>(tc))
+					{
+						if (const auto* md = m_file.get<NiMorphData>(mc->data); md && !md->morphs.empty())
+						{
+							item.morphRelative = md->relativeTargets != 0;
+							item.morphTargets.reserve(md->morphs.size());
+							for (const auto& m : md->morphs)
+								item.morphTargets.push_back({ m.frameName, m.legacyWeight, m.vectors.size() == n ? m.vectors : std::vector<Vec3>{} });
+						}
+						break;
+					}
+					c = tc->nextController;
+				}
+				m_model.items.push_back(std::move(item));
+			}
+
+			const File& m_file;
+			Model m_model;
+			std::unordered_map<Ref, int> m_nodeOf;
+			std::vector<Affine> m_bindWorld;
+		};
+	}
+
+	Model buildModel(const nif::File& file)
+	{
+		Model m = Builder(file).run();
+		if (!file.complete())
+			m.warnings.push_back(std::format("partial file: {}", *file.error));
+		return m;
+	}
+}

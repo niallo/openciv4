@@ -48,6 +48,8 @@ def _install_stubs():
 	state = {'focused': False, 'focused_widget': False}
 	host = types.ModuleType('oc4host')
 	host.screen_size = lambda: (1024, 768)
+	host.ui_text_width = lambda text, font=1: len(text) * 8
+	host.ui_text_measured = lambda: True
 	host.ui_focused = lambda: state['focused']
 	host.ui_focused_widget = lambda: state['focused_widget']
 	host.ui_changed = lambda: None
@@ -182,6 +184,37 @@ def test_multilist_and_slider(oc4screens, cpe):
 	assert (sliders[0][17], sliders[0][18], sliders[0][19]) == (42, 7, 9), 'Slider widget metadata not preserved'
 
 
+def test_military_advisor_redraw_z_order(oc4screens, cpe):
+	s = oc4screens.CyGInterfaceScreen('MilitaryAdvisor', 102)
+	s.setDimensions(0, 0, 1024, 768)
+	s.showScreen(0, False)
+
+	# Initial draw: unique-named panels + fixed-name leader portraits, unit toggle button/label, unit listbox
+	s.addPanel('MilPanel0', u'', u'', True, True, 480, 200, 300, 400, cpe.PanelStyles.PANEL_STYLE_STANDARD)
+	s.addPanel('MilPanel1', u'', u'', False, True, 20, 80, 600, 80, cpe.PanelStyles.PANEL_STYLE_STANDARD)
+	s.addCheckBoxGFC('MilLeader0', 'a.dds', 'h.dds', 30, 90, 64, 64, cpe.WidgetTypes.WIDGET_GENERAL, 2, 0, 0)
+	s.setButtonGFC('MilUnitBtn', u'', '', 490, 210, 20, 20, cpe.WidgetTypes.WIDGET_GENERAL, -1, -1, 0)
+	s.setLabel('MilUnitLabel', '', u'Show Individual Units', 1, 515, 212, 0.0, 1, cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+	s.addListBoxGFC('MilUnitList', u'', 490, 235, 280, 350, cpe.TableStyles.TABLE_STYLE_STANDARD)
+	s.appendListBoxString('MilUnitList', u'ALL UNITS', cpe.WidgetTypes.WIDGET_GENERAL, 1, 1, 1)
+
+	# Portrait click redraw (CvMilitaryAdvisor.refresh / CvBUGMilitaryAdvisor.UL_refresh):
+	# adds new panels with fresh widget names, then recreates the fixed-name controls on top
+	s.addPanel('MilPanel2', u'', u'', True, True, 480, 200, 300, 400, cpe.PanelStyles.PANEL_STYLE_STANDARD)
+	s.addPanel('MilPanel3', u'', u'', False, True, 20, 80, 600, 80, cpe.PanelStyles.PANEL_STYLE_STANDARD)
+	s.addCheckBoxGFC('MilLeader0', 'a.dds', 'h.dds', 30, 90, 64, 64, cpe.WidgetTypes.WIDGET_GENERAL, 2, 0, 0)
+	s.setButtonGFC('MilUnitBtn', u'', '', 490, 210, 20, 20, cpe.WidgetTypes.WIDGET_GENERAL, -1, -1, 0)
+	s.setLabel('MilUnitLabel', '', u'Show Individual Units', 1, 515, 212, 0.0, 1, cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+	s.addListBoxGFC('MilUnitList', u'', 490, 235, 280, 350, cpe.TableStyles.TABLE_STYLE_STANDARD)
+	s.appendListBoxString('MilUnitList', u'ALL UNITS', cpe.WidgetTypes.WIDGET_GENERAL, 1, 1, 1)
+
+	names = [it[0][1] for it in oc4screens.display() if it[0][0] == 102]
+	assert names.index('MilPanel3') < names.index('MilLeader0'), 'Recreated leader portrait buried behind new panel: %r' % (names,)
+	assert names.index('MilPanel2') < names.index('MilUnitBtn'), 'Recreated unit toggle button buried behind new panel: %r' % (names,)
+	assert names.index('MilPanel2') < names.index('MilUnitLabel'), 'Recreated unit toggle label buried behind new panel: %r' % (names,)
+	assert names.index('MilPanel2') < names.index('MilUnitList'), 'Recreated unit listbox buried behind new panel: %r' % (names,)
+
+
 def main():
 	cpe, state = _install_stubs()
 	import oc4screens
@@ -189,6 +222,7 @@ def main():
 	test_city_top_panel_unblocks_bfc(oc4screens, cpe)
 	test_focus_and_turn_guard_bindings(oc4screens, state)
 	test_multilist_and_slider(oc4screens, cpe)
+	test_military_advisor_redraw_z_order(oc4screens, cpe)
 	print('city_screen_ui_test.py: all passed')
 
 

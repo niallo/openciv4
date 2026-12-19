@@ -170,38 +170,28 @@ class _Screen(object):
 			# headings, the foreign advisor's leader buttons)
 			self.seq += 1
 			name = '\x01%d' % self.seq
+		# Retail GInterfaceScreen (0x00558a50) deletes any existing widget with this name and
+		# appends the newly constructed control at the front of its parent's child list. Keeping
+		# the old order/seq slot caused recreated controls (e.g. Military Advisor portraits,
+		# unit list and buttons) to fall behind freshly added panels; preserve only an explicit
+		# prior z-plane (e.g. from moveToFront).
 		old = self.widgets.get(name)
-		place = None
+		oldZ = old.z if old is not None else 0.0
 		if old is not None:
-			# (made again under its name: it keeps its place among the others, before and after
-			# it, as the engine changes a widget it has; the tech screen's title, a label kept
-			# as it is, stays over its top bar, a panel made again)
-			siblings = self.widgets[old.parent].children if old.parent in self.widgets else self.order
-			place = (old.seq, old.parent, siblings.index(name) if name in siblings else None, old.z)
 			self.remove(name)
 		w = _Widget(name, kind)
-		if place is None:
-			self.seq += 1
-			w.seq = self.seq
-		else:
-			w.seq = place[0]
-			w.z = place[3]
+		self.seq += 1
+		w.seq = self.seq
+		w.z = oldZ
 		parent = _str(parent) if parent else None
 		if parent in (None, '', 'Background') or parent not in self.widgets:
 			w.parent = None
-			if place is not None and place[1] is None and place[2] is not None:
-				self.order.insert(place[2], name)
-			else:
-				self.order.append(name)
+			self.order.append(name)
 			if mode == 'flow':
 				mode = 'abs'
 		else:
 			w.parent = parent
-			children = self.widgets[parent].children
-			if place is not None and place[1] == parent and place[2] is not None:
-				children.insert(place[2], name)
-			else:
-				children.append(name)
+			self.widgets[parent].children.append(name)
 		w.mode = mode
 		self.widgets[name] = w
 		_changed()
@@ -897,7 +887,8 @@ class CyGInterfaceScreen(object):
 	def _label(self, kind, szName, szAttachTo, szText, uiFlags, fX, fY, fZ, eFont, eType, iData1, iData2, mode):
 		w = self._s.get(szName)
 		text, flags, font = _text(szText), _int(uiFlags, _FONT_LEFT), _int(eFont, 1)
-		if w is not None and w.kind == kind and (w.parent or None) == (_str(szAttachTo) if szAttachTo and _str(szAttachTo) in self._s.widgets else None):
+		parent = _str(szAttachTo) if szAttachTo and _str(szAttachTo) in self._s.widgets else None
+		if w is not None and w.kind == kind and (w.parent or None) == parent:
 			# (the same label again, as updates do every frame: only what changed)
 			new = (text, flags, int(fX), int(fY), float(fZ), font, _int(eType), _int(iData1), _int(iData2))
 			if (w.text, w.flags, w.x, w.y, w.z, w.font, w.wt, w.d1, w.d2) != new:
@@ -907,6 +898,18 @@ class CyGInterfaceScreen(object):
 			# (set again it is shown again: the interface hides its labels, then sets the ones it wants)
 			if not w.shown:
 				w.shown = True
+				_changed()
+			# Retail setLabel/setText (0x0055b800 -> 0x00558a50) recreates the widget at the front
+			# of its parent. Restack to front whenever another widget was added after it so labels
+			# stay above newly created panels (e.g. Military Advisor, Tech Advisor), while avoiding
+			# redundant version bumps when already at the front (e.g. TimeText).
+			siblings = self._s.widgets[w.parent].children if w.parent else self._s.order
+			if w.seq < self._s.seq or (siblings and siblings[-1] != w.name):
+				if w.name in siblings:
+					siblings.remove(w.name)
+				siblings.append(w.name)
+				self._s.seq += 1
+				w.seq = self._s.seq
 				_changed()
 			return w
 		w = self._s.add(szName, kind, szAttachTo, mode)

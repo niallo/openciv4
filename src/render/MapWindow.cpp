@@ -3004,7 +3004,10 @@ namespace oc4::render
 		if (layers.grid != m->layersApplied.grid)
 			m->view->options.grid = layers.grid;
 		if (layers.bare != m->layersApplied.bare)
-			m->view->options.units = m->view->options.improvements = !layers.bare;
+		{
+			m->view->options.units = m->view->options.banners = !layers.bare;
+			m->view->options.bareMap = layers.bare;
+		}
 		m->layersApplied = layers;
 	}
 

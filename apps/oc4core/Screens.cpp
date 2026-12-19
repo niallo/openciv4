@@ -1151,32 +1151,51 @@ if _walls:
 			}
 		}
 		// The help for the widget under the mouse, in the screens' help area.
+		float x = 7, y = float(height) - 172, w = 350;
+		bool right = true, down = false, areaFloating = false;
+		try
+		{
+			if (py::object area = py::module_::import("oc4screens").attr("helpArea")(); !area.is_none())
+			{
+				auto t = area.cast<py::tuple>();
+				x = t[0].cast<float>();
+				y = t[1].cast<float>();
+				w = t[2].cast<float>();
+				right = t[4].cast<bool>();
+				down = t[5].cast<bool>();
+				if (t.size() > 6)
+					areaFloating = t[6].cast<bool>();
+			}
+		}
+		catch (py::error_already_set& e)
+		{
+			printPythonError(e);
+		}
 		const render::Modifiers held = render::heldModifiers();
 		const int heldBits = (held.shift ? 1 : 0) | (held.ctrl ? 2 : 0) | (held.alt ? 4 : 0);
-		if (const int hovered = window.uiHovered(); hovered != m_hovered || (hovered >= 0 && heldBits != m_hoveredMods))
+		const int hovered = window.uiHovered();
+		// Retail CvCtrlToolTip::onShow (0x00616440) floats tooltips beside the hovered widget whenever
+		// CvInterface::isFocused() (0x00506bc0) is true — i.e., in the city screen (bFloating=True)
+		// and on any advisor/Civilopedia/modal screen over the main interface.
+		const bool widgetFloating = areaFloating || (hovered >= 0 && size_t(hovered) < m_items.size() && m_items[size_t(hovered)].screen != m_mainId);
+		const bool areaChanged = !m_helpAreaSet || x != m_helpX || y != m_helpY || w != m_helpW ||
+			right != m_helpRight || down != m_helpDown || areaFloating != m_helpFloating;
+		if (hovered != m_hovered || (hovered >= 0 && heldBits != m_hoveredMods))
 		{
 			m_hovered = hovered;
 			m_hoveredMods = heldBits;
+			m_helpAreaSet = true;
+			m_helpX = x; m_helpY = y; m_helpW = w;
+			m_helpRight = right; m_helpDown = down; m_helpFloating = areaFloating;
 			const std::string text = hovered >= 0 && size_t(hovered) < m_items.size() ? help(m_items[size_t(hovered)]) : std::string();
-			float x = 7, y = float(height) - 172, w = 350;
-			bool right = true, down = false;
-			try
-			{
-				if (py::object area = py::module_::import("oc4screens").attr("helpArea")(); !area.is_none())
-				{
-					auto t = area.cast<py::tuple>();
-					x = t[0].cast<float>();
-					y = t[1].cast<float>();
-					w = t[2].cast<float>();
-					right = t[4].cast<bool>();
-					down = t[5].cast<bool>();
-				}
-			}
-			catch (py::error_already_set& e)
-			{
-				printPythonError(e);
-			}
-			window.setUiHelp(text, x, y, w, right, down);
+			window.setUiHelp(text, x, y, w, right, down, widgetFloating);
+		}
+		else if (areaChanged)
+		{
+			m_helpAreaSet = true;
+			m_helpX = x; m_helpY = y; m_helpW = w;
+			m_helpRight = right; m_helpDown = down; m_helpFloating = areaFloating;
+			window.setUiHelpArea(x, y, w, right, down, hovered >= 0 ? widgetFloating : areaFloating);
 		}
 	}
 

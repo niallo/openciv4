@@ -213,6 +213,44 @@ int main()
 		check(!ui.tooltipVisible(5.2), "non-monotonic clock resets start cleanly");
 		ui.updateTooltipTimer(5.5);
 		check(ui.tooltipVisible(5.5), "visible 500ms after reset clock");
+
+		// setHelpArea updates layout config without resetting hover timer or clearing text.
+		ui.setHelpArea(0, 0, 390, true, true, true);
+		check(ui.tooltipVisible(5.5), "setHelpArea preserves tooltip visibility");
+	}
+
+	// 4) Floating tooltip placement (retail CvCtrlToolTip 0x00616750 + 0x007b1676 + cursor plot help).
+	{
+		const float sw = 1280, sh = 720;
+
+		// City-screen production chooser unit button (e.g. Settler/Worker at bottom-center):
+		// fits to the left of the button and flips to bottom-aligned upward so it stays above bottom edge.
+		const UiLayer::TooltipRect unitBtn{ 400, 600, 442, 642 };
+		auto p = UiLayer::placeFloatingTooltip(240, 140, sw, sh, &unitBtn, 420, 620);
+		check(near(p.x, 160) && near(p.y, 502), "floating unit button: left of button, bottom-aligned upward");
+
+		// Left-edge widget (e.g. build queue / left sidebar): flips to right side of widget.
+		const UiLayer::TooltipRect leftQueue{ 16, 600, 200, 630 };
+		p = UiLayer::placeFloatingTooltip(240, 140, sw, sh, &leftQueue, 100, 615);
+		check(near(p.x, 201) && near(p.y, 490), "floating left-edge widget flips to right side");
+
+		// Right-edge widget (e.g. specialist icon): stays on left side and top-aligned when room below.
+		const UiLayer::TooltipRect specialist{ 1180, 300, 1220, 340 };
+		p = UiLayer::placeFloatingTooltip(240, 100, sw, sh, &specialist, 1200, 320);
+		check(near(p.x, 940) && near(p.y, 300), "floating right-edge widget stays left and top-aligned");
+
+		// Wide top bar (e.g. PopulationBar / ProductionBar): drops cleanly below bar near cursor.
+		const UiLayer::TooltipRect foodBar{ 260, 75, 1020, 95 };
+		p = UiLayer::placeFloatingTooltip(320, 120, sw, sh, &foodBar, 500, 85);
+		check(near(p.x, 512) && near(p.y, 97), "floating wide bar places below bar near cursor");
+
+		// Floating plot tooltip (target == nullptr): cursor + 18 in interior.
+		p = UiLayer::placeFloatingTooltip(220, 80, sw, sh, nullptr, 600, 350);
+		check(near(p.x, 618) && near(p.y, 368), "floating plot tooltip offsets from cursor in interior");
+
+		// Floating plot tooltip near bottom-right flips left and above cursor.
+		p = UiLayer::placeFloatingTooltip(220, 80, sw, sh, nullptr, 1180, 680);
+		check(near(p.x, 950) && near(p.y, 590), "floating plot tooltip flips left and above near bottom-right");
 	}
 
 	if (!failures)

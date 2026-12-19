@@ -150,7 +150,7 @@ class _Screen(object):
 		self.shown = False
 		self.main = False
 		self.dims = None
-		self.helpArea = None   # (x, y, width, minWidth, expandRight, expandDown)
+		self.helpArea = None   # (x, y, width, minWidth, expandRight, expandDown, floating)
 		self.helpText = u''
 		self.minimap = None
 		self.mm = None         # its own minimap's layers (not the main interface's): see _Minimap
@@ -978,7 +978,7 @@ class CyGInterfaceScreen(object):
 			_set(w, 'shown', False)
 
 	def setHelpTextArea(self, fWidth, eFont, fX, fY, fZ, bFloating, szArtFile, bExpandRight, bExpandDown, uiFlags, iMinWidth):
-		self._s.helpArea = (int(fX), int(fY), int(fWidth), int(iMinWidth), bool(bExpandRight), bool(bExpandDown))
+		self._s.helpArea = (int(fX), int(fY), int(fWidth), int(iMinWidth), bool(bExpandRight), bool(bExpandDown), bool(bFloating))
 
 	def setHelpTextString(self, szString):
 		self._s.helpText = _text(szString)
@@ -2051,7 +2051,10 @@ def rowClicked(fileId, name, part, shift, ctrl):
 
 
 def helpArea():
-	"""(x, y, width, min width, expand right, expand down) of the main interface's help, or None."""
+	"""(x, y, width, min width, expand right, expand down, floating) of the active help area, or None."""
+	for s in sorted(_screens.values(), key=lambda s: (-s.shownAt, -s.id)):
+		if s.shown and not s.main and s.helpArea is not None:
+			return s.helpArea
 	for s in _screens.values():
 		if s.main and s.helpArea is not None:
 			return s.helpArea

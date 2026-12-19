@@ -143,6 +143,64 @@ namespace oc4::render
 		};
 	}
 
+	UiLayer::TooltipPlacement UiLayer::placeFloatingTooltip(float w, float h, float sw, float sh,
+		const TooltipRect* target, float mouseX, float mouseY)
+	{
+		float x = 0.0f, y = 0.0f;
+		if (target)
+		{
+			const float tx0 = std::min(target->x0, target->x1);
+			const float tx1 = std::max(target->x0, target->x1);
+			const float ty0 = std::min(target->y0, target->y1);
+			const float ty1 = std::max(target->y0, target->y1);
+			const float leftSpace = tx0;
+			const float rightSpace = sw - tx1;
+			const float topSpace = ty0;
+			const float bottomSpace = sh - ty1;
+
+			// Retail CvCtrlToolTip (0x0061640f default align = 0x1, layout 0x007b1676):
+			// place immediately left of the hovered widget, flipping right if there is more room there,
+			// and top-aligned by default, flipping to bottom-aligned when overflowing the bottom edge.
+			// For wide horizontal bars (e.g. city food/production bars) where neither side fits,
+			// anchor below/above the bar near the cursor so the tooltip does not cover the bar.
+			if (leftSpace < w && rightSpace < w && (tx1 - tx0) > sw * 0.35f)
+			{
+				x = mouseX >= 0.0f ? mouseX + 12.0f : tx0;
+				if (x + w > sw)
+					x = mouseX >= 0.0f ? mouseX - w - 8.0f : sw - w;
+				y = bottomSpace >= h || bottomSpace >= topSpace ? ty1 + 2.0f : ty0 - h - 2.0f;
+			}
+			else
+			{
+				if (leftSpace < w && rightSpace > leftSpace)
+					x = tx1 + 1.0f;
+				else
+					x = tx0 - w;
+
+				if ((sh - ty0) < h && topSpace > bottomSpace)
+					y = ty1 - h;
+				else
+					y = ty0;
+			}
+		}
+		else
+		{
+			// Cursor-anchored floating tooltip (e.g. city-screen plot hover with bFloating=True).
+			const float cx = mouseX >= 0.0f ? mouseX : sw * 0.5f;
+			const float cy = mouseY >= 0.0f ? mouseY : sh * 0.5f;
+			x = cx + 18.0f;
+			if (x + w > sw)
+				x = cx - w - 10.0f;
+			y = cy + 18.0f;
+			if (y + h > sh)
+				y = cy - h - 10.0f;
+		}
+		return {
+			std::clamp(x, 0.0f, std::max(sw - w, 0.0f)),
+			std::clamp(y, 0.0f, std::max(sh - h, 0.0f)),
+		};
+	}
+
 	UiLayer::EndTurnColorState UiLayer::endTurnStateFromText(std::string_view text, bool enabled)
 	{
 		if (!enabled)
@@ -485,6 +543,23 @@ namespace oc4::render
 
 	void UiLayer::drawPlotHelp(Overlay& o, const std::wstring& text)
 	{
+		if (m_helpFloating)
+		{
+			const float sw = o.screenWidth(), sh = o.screenHeight();
+			const float naturalW = o.richWidth(text, m_sizes[2], false) + 24.0f;
+			const float w = std::clamp(naturalW, std::min(140.0f, m_helpWidth), m_helpWidth);
+			const float h = o.richHeight(text, w - 20.0f, m_sizes[2], false) + 10.0f;
+			const TooltipPlacement pos = placeFloatingTooltip(w, h, sw, sh, nullptr, float(m_mouseX), float(m_mouseY));
+			if (!m_tooltip.empty())
+				Theme::draw(o, m_tooltip, pos.x, pos.y, pos.x + w, pos.y + h);
+			else
+			{
+				o.rect(pos.x, pos.y, pos.x + w, pos.y + h, kPanel, 0.93f, 5);
+				o.frame(pos.x, pos.y, pos.x + w, pos.y + h, kEdge, 0.6f, 5, 1);
+			}
+			o.richBlock(text, pos.x + 10.0f, pos.y + 5.0f, w - 20.0f, m_sizes[2], false, kText);
+			return;
+		}
 		const float w = m_helpWidth, h = o.richHeight(text, w - 10, m_sizes[2], false);
 		const float x = std::clamp(m_helpRight ? m_helpX : m_helpX - w, 0.0f, std::max(o.screenWidth() - w, 0.0f)) + 5;
 		const float y = std::clamp(m_helpDown ? m_helpY : m_helpY - h - 4, 0.0f, std::max(o.screenHeight() - h, 0.0f));
@@ -573,7 +648,7 @@ namespace oc4::render
 		return MapWindow::UiClick{ pressed, m_pressedRight, shift, ctrl, alt };
 	}
 
-	void UiLayer::setHelp(const std::string& text, float x, float y, float width, bool expandRight, bool expandDown, TooltipAlign align)
+	void UiLayer::setHelp(const std::string& text, float x, float y, float width, bool expandRight, bool expandDown, TooltipAlign align, bool floating)
 	{
 		m_help = widen(text);
 		m_helpX = x;
@@ -582,8 +657,19 @@ namespace oc4::render
 		m_helpRight = expandRight;
 		m_helpDown = expandDown;
 		m_helpAlign = align;
+		m_helpFloating = floating;
 		if (m_help.empty())
 			resetHoverTimer();
+	}
+
+	void UiLayer::setHelpArea(float x, float y, float width, bool expandRight, bool expandDown, bool floating)
+	{
+		m_helpX = x;
+		m_helpY = y;
+		m_helpWidth = std::max(200.0f, width);
+		m_helpRight = expandRight;
+		m_helpDown = expandDown;
+		m_helpFloating = floating;
 	}
 
 	void UiLayer::updateTooltipTimer(double clock)
@@ -1035,26 +1121,35 @@ namespace oc4::render
 				? m_helpAlign
 				: (m_hover >= 0 ? toolTipAlignment(m_hover) : TooltipAlign::Default);
 			std::optional<TooltipRect> target;
-			if (activeAlign != TooltipAlign::Default && m_hover >= 0 && size_t(m_hover) < m_items.size())
+			if ((activeAlign != TooltipAlign::Default || m_helpFloating) && m_hover >= 0 && size_t(m_hover) < m_items.size())
 			{
 				const Item& hoveredItem = m_items[size_t(m_hover)];
 				target = TooltipRect{ hoveredItem.x0, hoveredItem.y0, hoveredItem.x1, hoveredItem.y1 };
 			}
 			// A help taller than the room it grows into gets wider, then is kept on the screen.
-			const float room = target
+			const float room = (target || m_helpFloating)
 				? std::max(sh, 100.0f)
 				: std::max(m_helpDown ? sh - m_helpY : m_helpY, 100.0f);
-			const float widest = target
+			const float widest = (target || m_helpFloating)
 				? std::max(sw, m_helpWidth)
 				: std::max(m_helpRight ? sw - m_helpX : m_helpX, m_helpWidth);
-			float w = m_helpWidth, h = o.richHeight(m_help, w - 20, m_sizes[2], false) + 10;
+			float w = m_helpWidth;
+			if (m_helpFloating || activeAlign != TooltipAlign::Default)
+			{
+				const float naturalW = o.richWidth(m_help, m_sizes[2], false) + 24.0f;
+				w = std::clamp(naturalW, std::min(140.0f, m_helpWidth), m_helpWidth);
+			}
+			float h = o.richHeight(m_help, w - 20, m_sizes[2], false) + 10;
 			while (h > room && w < widest)
 			{
 				w = std::min(w * 1.5f, widest);
 				h = o.richHeight(m_help, w - 20, m_sizes[2], false) + 10;
 			}
-			const TooltipPlacement pos = placeTooltip(w, h, sw, sh, m_helpX, m_helpY, m_helpRight, m_helpDown,
-				activeAlign, target ? &*target : nullptr);
+			const TooltipPlacement pos = (activeAlign != TooltipAlign::Default && target)
+				? placeTooltip(w, h, sw, sh, m_helpX, m_helpY, m_helpRight, m_helpDown, activeAlign, &*target)
+				: (m_helpFloating
+					? placeFloatingTooltip(w, h, sw, sh, target ? &*target : nullptr, float(m_mouseX), float(m_mouseY))
+					: placeTooltip(w, h, sw, sh, m_helpX, m_helpY, m_helpRight, m_helpDown, TooltipAlign::Default, nullptr));
 			// (in the theme's tooltip)
 			if (!m_tooltip.empty())
 				Theme::draw(o, m_tooltip, pos.x, pos.y, pos.x + w, pos.y + h);

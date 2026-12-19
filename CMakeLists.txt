@@ -409,6 +409,12 @@ target_link_libraries(theme_combine_test PRIVATE oc4_options oc4_render)
 add_test(NAME theme_combine COMMAND theme_combine_test)
 set_target_properties(theme_combine_test PROPERTIES FOLDER "tests")
 
+add_executable(ui_tooltip_test tests/ui_tooltip_test.cpp)
+target_include_directories(ui_tooltip_test PRIVATE src)
+target_link_libraries(ui_tooltip_test PRIVATE oc4_options oc4_render)
+add_test(NAME ui_tooltip COMMAND ui_tooltip_test)
+set_target_properties(ui_tooltip_test PROPERTIES FOLDER "tests")
+
 add_executable(flag_art_test tests/flag_art_test.cpp)
 target_include_directories(flag_art_test PRIVATE src)
 target_link_libraries(flag_art_test PRIVATE oc4_options oc4_render)

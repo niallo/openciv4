@@ -85,6 +85,13 @@ namespace oc4::render
 			TooltipAlign align = TooltipAlign::Default,
 			const TooltipRect* target = nullptr);
 
+		// Places a floating tooltip (retail CvCtrlToolTip::getToolTipPosition 0x00616750 + 0x007b1676):
+		// when `target` is present, positions adjacent to the hovered widget (left by default, flipping
+		// right/bottom-aligned when overflowing the viewport, or below/above wide bars near cursor);
+		// when `target` is null (e.g. city-screen plot hover), floats near (mouseX, mouseY) with edge flip.
+		static TooltipPlacement placeFloatingTooltip(float w, float h, float sw, float sh,
+			const TooltipRect* target, float mouseX, float mouseY);
+
 		UiLayer(ButtonArt& art, Theme& theme) : m_art(art), m_theme(theme) {}
 
 		void set(std::vector<MapWindow::UiItem> items);
@@ -127,7 +134,8 @@ namespace oc4::render
 		std::optional<MapWindow::UiClick> release(int x, int y, bool shift, bool ctrl, bool alt);
 
 		void setHelp(const std::string& text, float x, float y, float width, bool expandRight, bool expandDown,
-			TooltipAlign align = TooltipAlign::Default);
+			TooltipAlign align = TooltipAlign::Default, bool floating = false);
+		void setHelpArea(float x, float y, float width, bool expandRight, bool expandDown, bool floating = false);
 		// Configurable hover delay in seconds before a hovered widget's tooltip appears (default 250ms).
 		void setTooltipDelay(double seconds) { m_tooltipDelay = seconds > 0.0 ? seconds : 0.0; }
 		double tooltipDelay() const { return m_tooltipDelay; }
@@ -212,7 +220,7 @@ namespace oc4::render
 		bool m_pressedRight = false;
 		std::wstring m_help;
 		float m_helpX = 0, m_helpY = 0, m_helpWidth = 350;
-		bool m_helpRight = true, m_helpDown = false;
+		bool m_helpRight = true, m_helpDown = false, m_helpFloating = false;
 		TooltipAlign m_helpAlign = TooltipAlign::Default;
 		std::map<int, TooltipAlign> m_tooltipAligns;
 		double m_tooltipDelay = kDefaultTooltipDelay;

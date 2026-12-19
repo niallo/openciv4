@@ -141,6 +141,9 @@ namespace oc4::host
 		std::vector<Item> m_items;
 		int m_hovered = -1;
 		int m_hoveredMods = 0;
+		bool m_helpAreaSet = false;
+		float m_helpX = 0, m_helpY = 0, m_helpW = 350;
+		bool m_helpRight = true, m_helpDown = false, m_helpFloating = false;
 		std::pair<int, int> m_mouse{ -1, -1 }; // where the mouse was at the clicks taken
 		unsigned m_diploVersion = 0;           // the talk the diplomacy screen shows
 		std::vector<std::pair<int, std::wstring>> m_talkAnswers; // the player's answers in it, last frame

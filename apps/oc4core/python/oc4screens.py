@@ -1559,7 +1559,12 @@ def _size(s, w):
 		return _resolution[0], _resolution[1]
 	if w.kind in ('label', 'text'):
 		# (a text, setText, is in the theme's size 3 whatever font it names; a label in its own)
-		return max(w.w, _textWidth(w.text, 3 if w.kind == 'text' else w.font)), _TEXT_HEIGHT.get(w.font, 18)
+		tw = _textWidth(w.text, 3 if w.kind == 'text' else w.font)
+		if tw == 0 and w.text:
+			# Whitespace-only spacer labels (e.g. SevoPediaImprovement attachLabel(..., "  "))
+			# must keep a small non-zero width so horizontal flow does not expand them to the full panel.
+			tw = max(4, len(w.text) * 4)
+		return max(w.w, tw), _TEXT_HEIGHT.get(w.font, 18)
 	if w.kind == 'multiline':
 		# (one placed with a height, addMultilineText, is that high: a longer text scrolls in it)
 		if w.mode != 'flow' and w.h > 0:
@@ -1603,8 +1608,9 @@ def _display_widget(s, w, ox, oy, clip, flow, out, cell=None):
 		x, y = flow[0], flow[1]
 	width, height = _size(s, w)
 	if w.mode == 'flow':
-		# (one of no width of its own takes the rest of its parent's; a text then wraps there)
-		if not width:
+		# (one of no width of its own takes the rest of its parent's; a text then wraps there;
+		# in a horizontal flow, never expand a zero-width label/text to the entire panel width)
+		if not width and (flow[2] or w.kind not in ('label', 'text')):
 			width = max(0, flow[3] - (x - flow[4]))
 		if w.kind == 'multiline' and width:
 			height = max(w.h, _textHeight(w.text, width, w.font))

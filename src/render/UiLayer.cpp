@@ -723,6 +723,8 @@ namespace oc4::render
 						o.rect(x0, y0, x1, y1, it.hasColor ? it.color : kPanel, 0.8f * alpha, 4);
 					o.frame(x0, y0, x1, y1, kEdge, 0.45f * alpha, 4, 1);
 				}
+				if (!it.text.empty())
+					o.richText(widen(it.text), x0 + 8, y0 + 3, m_sizes[2], true, kText, alpha);
 				break;
 			case Kind::Image:
 			case Kind::Graphic:

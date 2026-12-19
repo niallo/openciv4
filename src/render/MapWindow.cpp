@@ -1744,10 +1744,11 @@ namespace oc4::render
 			renderHeads();
 			if (!overlay->begin())
 				return;
-			view->drawOverlay(*overlay);
 			drawMarks();
-			drawLayers();
+			drawLayers(true, false);
 			drawPath();
+			view->drawOverlay(*overlay);
+			drawLayers(false, true);
 			if (ui.active())
 			{
 				// The game's own interface: it has the status, the scores, the unit's buttons.
@@ -2144,17 +2145,19 @@ namespace oc4::render
 			return onGround(m) && MapWindow::decodePlotLayer(m) == 0 && m.color.r > 0.7f && m.color.g > 0.7f && m.color.b > 0.7f;
 		}
 
-		// The game's layers over the plots near the camera: the yields (as many symbols as the
-		// plot gives, a row each), the resources' bubbles, the units' icons over their stacks.
-		void drawLayers()
+		// The game's layers over the plots near the camera: the yields (drawn back-to-front before
+		// city/unit overlays), and the resources' bubbles and units' icons (drawn after).
+		void drawLayers(bool yieldsPass = true, bool iconsPass = true)
 		{
-			const bool showYields = layers.yields || cityView;
-			if (!showYields && !layers.resources && !layers.units)
+			const bool showYields = yieldsPass && (layers.yields || cityView);
+			const bool showResources = iconsPass && layers.resources;
+			const bool showUnits = iconsPass && layers.units;
+			if (!showYields && !showResources && !showUnits)
 				return;
 			const auto& map = view->map();
 			// (the yields and unit icons only near the ground; the resources' bubbles at every height)
 			const bool low = cityView || camera.distance <= 32 * plot();
-			if (map.width <= 0 || (!low && !layers.resources))
+			if (map.width <= 0 || (!low && !showResources))
 				return;
 			const int activeCityX = cityView && cityX >= 0 ? normalizePlotCoord(cityX, map.width, map.wrapX) : -1;
 			const int activeCityY = cityView && cityY >= 0 ? normalizePlotCoord(cityY, map.height, map.wrapY) : -1;
@@ -2191,21 +2194,17 @@ namespace oc4::render
 			std::vector<Bubble> bubbles;
 			if (bubbleSides.size() != map.plots.size())
 				bubbleSides.assign(map.plots.size(), 0);
-			for (int y = 0; y < map.height; ++y)
-				for (int x = 0; x < map.width; ++x)
-				{
-					const PlotView& p = map.plots[size_t(x) + size_t(y) * size_t(map.width)];
-					if (view->options.fog && !p.revealed)
-						continue;
-					float sx = 0, sy = 0, clipW = 0;
-					if (!toScreen((float(x) + 0.5f) * plot(), (float(y) + 0.5f) * plot(), 0, sx, sy, &clipW))
-						continue;
-					// (on a city's screen the original shows no resources' bubbles, nor units' icons)
-					if (layers.resources && !cityView && p.bonus >= 0 && size_t(p.bonus) < map.bonusButtons.size())
-						if (const ButtonArt::Icon* ic = art.icon(map.bonusButtons[size_t(p.bonus)]))
-							bubbles.push_back({ sx, sy, ic, bubbleSide(size_t(x) + size_t(y) * size_t(map.width), sx) });
-					if (low && showYields)
+			if (low && showYields)
+				// Draw yields back-to-front (north to south) so closer tiles never get covered by farther ones.
+				for (int y = map.height - 1; y >= 0; --y)
+					for (int x = 0; x < map.width; ++x)
 					{
+						const PlotView& p = map.plots[size_t(x) + size_t(y) * size_t(map.width)];
+						if (view->options.fog && !p.revealed)
+							continue;
+						float sx = 0, sy = 0, clipW = 0;
+						if (!toScreen((float(x) + 0.5f) * plot(), (float(y) + 0.5f) * plot(), 0, sx, sy, &clipW))
+							continue;
 						float yieldAlpha = 1.0f;
 						if (cityView && activeCityX >= 0 && activeCityY >= 0)
 						{
@@ -2230,7 +2229,7 @@ namespace oc4::render
 							if (activeCols > 0)
 							{
 								const float cellSize = MapWindow::yieldCellSizeForTile(tilePx);
-								const float colStep = cellSize * 0.82f;
+								const float colStep = cellSize * 0.80f;
 								const float rowStep = cellSize * 0.72f;
 								const float startX = sx - colStep * 0.5f * float(activeCols - 1);
 								int colIdx = 0;
@@ -2258,9 +2257,12 @@ namespace oc4::render
 						}
 						else
 						{
-							// Fallback when yields.dds is absent: scaled GameFont glyphs proportional to tile size.
-							const float size = std::clamp(tilePx * 0.24f, 12.0f, 44.0f);
-							float ry = sy - size * 0.5f * float(int(p.yields[0] > 0) + int(p.yields[1] > 0) + int(p.yields[2] > 0)) * 1.1f;
+							// Fallback when yields.dds is absent: scaled GameFont glyphs sized to stay inside the tile.
+							// Note: Overlay draws inline <img=font:...> at size * 1.25, so 0.13 * tilePx yields ~0.16 * tilePx icons.
+							const float size = std::clamp(tilePx * 0.13f, 10.0f, 24.0f);
+							const int activeRows = int(p.yields[0] > 0) + int(p.yields[1] > 0) + int(p.yields[2] > 0);
+							const float lineStep = size * 1.05f;
+							float ry = sy - lineStep * 0.5f * float(activeRows);
 							for (int k = 0; k < 3; ++k)
 							{
 								const int n = p.yields[k];
@@ -2275,16 +2277,28 @@ namespace oc4::render
 								// (in the yields' colours: the font's stand-ins have none of their own)
 								static const Color kYield[3] = { { 0.55f, 0.95f, 0.35f }, { 0.75f, 0.8f, 0.95f }, { 1, 0.85f, 0.2f } };
 								overlay->richText(row, sx, ry, size, true, kYield[k], yieldAlpha, Overlay::Align::Center);
-								ry += size * 1.1f;
+								ry += lineStep;
 							}
 						}
 					}
-				}
+			if (showResources && !cityView)
+				for (int y = 0; y < map.height; ++y)
+					for (int x = 0; x < map.width; ++x)
+					{
+						const PlotView& p = map.plots[size_t(x) + size_t(y) * size_t(map.width)];
+						if ((view->options.fog && !p.revealed) || p.bonus < 0 || size_t(p.bonus) >= map.bonusButtons.size())
+							continue;
+						float sx = 0, sy = 0;
+						if (!toScreen((float(x) + 0.5f) * plot(), (float(y) + 0.5f) * plot(), 0, sx, sy))
+							continue;
+						if (const ButtonArt::Icon* ic = art.icon(map.bonusButtons[size_t(p.bonus)]))
+							bubbles.push_back({ sx, sy, ic, bubbleSide(size_t(x) + size_t(y) * size_t(map.width), sx) });
+					}
 			// (in the plots' order, south to north and west to east, as the original draws them: where
 			// bubbles crowd, the farther and the more easterly one covers its neighbour)
 			for (const Bubble& b : bubbles)
 				drawResourceBubble(b.x, b.y, *b.icon, b.side);
-			if (low && layers.units && !cityView)
+			if (low && showUnits && !cityView)
 				for (const UnitView& u : map.units)
 				{
 					if (u.button.empty() || (view->options.fog && !map.plots[size_t(u.x) + size_t(u.y) * size_t(map.width)].visible))
@@ -3065,8 +3079,8 @@ namespace oc4::render
 	float MapWindow::yieldCellSizeForTile(float tileScreenSize)
 	{
 		if (tileScreenSize <= 0.0f)
-			return 14.0f;
-		return std::clamp(tileScreenSize * 0.36f, 14.0f, 88.0f);
+			return 12.0f;
+		return std::clamp(tileScreenSize * 0.22f, 12.0f, 48.0f);
 	}
 
 	MapWindow::YieldAtlasRect MapWindow::yieldAtlasCellRect(int atlasIndex, uint32_t texWidth, uint32_t texHeight)

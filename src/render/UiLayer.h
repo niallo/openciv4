@@ -175,9 +175,18 @@ namespace oc4::render
 		Theme::Skin m_tooltip; // the theme's (the help's box)
 		Theme::Skin m_endTurnDot; // SF_CtrlTheme_Civ4_Control_Button_EndTurn_Skin (HUD_EndTurn.tga)
 		// The theme's pull down (GFC_Control_StandardComboBox_Style): its box and its button, plain
-		// and under the mouse; its open list's box, frame and chosen item.
+		// and under the mouse; its open list's box, frame and chosen item; ViewItem AltText colours.
 		std::array<Theme::Skin, 2> m_comboBox, m_comboButton;
 		Theme::Skin m_dropInner, m_dropBorder, m_dropSelect;
+		bool m_comboColoured = false;
+		Color m_comboText{ 64.0f / 255.0f, 40.0f / 255.0f, 38.0f / 255.0f };
+		float m_comboTextAlpha = 1.0f;
+		Color m_comboShadow{ 1.0f, 227.0f / 255.0f, 200.0f / 255.0f };
+		float m_comboShadowAlpha = 128.0f / 255.0f;
+		Color m_comboTextDisable{ 43.0f / 255.0f, 40.0f / 255.0f, 17.0f / 255.0f };
+		float m_comboTextDisableAlpha = 1.0f;
+		Color m_comboShadowDisable{ 182.0f / 255.0f, 171.0f / 255.0f, 151.0f / 255.0f };
+		float m_comboShadowDisableAlpha = 128.0f / 255.0f;
 		// The theme's scroll bars (GFC_Control_StandardScroll_Style): the shaft, up and down and
 		// across, and the grip, plain and under the mouse.
 		std::array<Theme::Skin, 2> m_shaft;

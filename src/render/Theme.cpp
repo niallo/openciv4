@@ -821,8 +821,28 @@ namespace oc4::render
 			bool tinted = false;
 			if (const Value* f = has("FactorColor"))
 				if (const Value* combine = resolve(s, has("FactorCombine"));
-					combine && combine->kind == Value::Kind::Call && !combine->args.empty() && combine->args[0].text == "Modulate")
-					tinted = colour(s, f, tint, tintAlpha);
+					combine && combine->kind == Value::Kind::Call && !combine->args.empty())
+				{
+					// GColorCombine(rgbOp, alphaOp): e.g. (Modulate, Source) modulates RGB by
+					// FactorColor while preserving the bitmap's original alpha (Panel_Main_Style).
+					const std::string& rgbOp = combine->args[0].text;
+					const std::string& alphaOp = combine->args.size() > 1 ? combine->args[1].text : rgbOp;
+					const bool modRgb = rgbOp == "Modulate";
+					const bool modAlpha = alphaOp == "Modulate";
+					if (modRgb || modAlpha)
+					{
+						Color c{ 1, 1, 1 };
+						float a = 1;
+						if (colour(s, f, c, a))
+						{
+							if (modRgb)
+								tint = c;
+							if (modAlpha)
+								tintAlpha = a;
+							tinted = true;
+						}
+					}
+				}
 			if (const Value* v = has("Image"))
 				l.image = bitmap(s, v, tinted ? &tint : nullptr, tintAlpha, hasColorKey ? &ck : nullptr);
 			if (const Value* v = has("Center"))

@@ -12,6 +12,7 @@
 #include "render/TextLayout.h"
 
 #include <array>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -104,6 +105,8 @@ namespace oc4::render
 		// The colour of the text's shadow (one pixel down and right) until changed again; black by default.
 		void setShadow(Color colour, float alpha) { m_shadow = colour; m_shadowAlpha = alpha; }
 		void resetShadow() { setShadow({ 0, 0, 0 }, 0.8f); }
+		// Registers an extra font directory (e.g. Civ4's Resource/Civ4 for bundled Sylfaen).
+		void addFontPath(const std::filesystem::path& folder);
 		// The face for all text, and the pixel sizes of the markup's <font=0..4> (the theme's).
 		void setFonts(std::wstring family, const std::array<float, 5>& sizes);
 

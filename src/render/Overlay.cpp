@@ -375,6 +375,12 @@ namespace oc4::render
 		strip(-solid, peak, -edge, 0);
 	}
 
+	void Overlay::addFontPath(const std::filesystem::path& folder)
+	{
+		m_fonts.addSearchPath(folder);
+		m_layouts.clear();
+	}
+
 	void Overlay::setFonts(std::wstring family, const std::array<float, 5>& sizes)
 	{
 		if (family == m_family && sizes == m_sizes)

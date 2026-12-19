@@ -92,6 +92,14 @@ namespace oc4::render
 			overlay = std::make_unique<Overlay>(*renderer);
 			updateUiScale();
 			overlay->setArt(&art);
+			// Register Civ4's bundled font folders (Sylfaen TTFs) before resolving theme fonts.
+			for (const std::filesystem::path& root : assets.layerRoots())
+			{
+				const std::filesystem::path base = root.parent_path();
+				overlay->addFontPath(base / "Resource/Civ4");
+				overlay->addFontPath(base / "Resource/Fonts");
+				overlay->addFontPath(root / "res/Fonts");
+			}
 			// The game's interface theme: the screens' and the popups' look, the text's face.
 			if (theme.load(assets.layerRoots()))
 			{

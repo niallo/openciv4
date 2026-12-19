@@ -5,6 +5,7 @@
 // FreeType elsewhere (FontFreeType.cpp).
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -19,6 +20,9 @@ namespace oc4::render
 		~Fonts();
 		Fonts(const Fonts&) = delete;
 		Fonts& operator=(const Fonts&) = delete;
+
+		// Adds a directory to search for font files (e.g. Civ4's Resource/Civ4 and Resource/Fonts).
+		void addSearchPath(const std::filesystem::path& folder);
 
 		// A face of the family (or a default one when it is missing); faces are numbered from 0.
 		int face(const std::wstring& family, bool bold, bool italic);

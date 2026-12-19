@@ -218,6 +218,12 @@ namespace oc4::render
 			m_dropBorder = m_theme.skin("SF_CtrlTheme_Civ4_Control_ComboBox_Standard_PopupBoxTableBorder_Style",
 				"GFC_CtrlTheme_Bitmap_Control_Border_Skin_Full_Default");
 			m_dropSelect = m_theme.skin(combo, "GFC_CtrlTheme_Bitmap_Control_ComboBox_Skin_PopupItem_Select");
+			// Retail Civ4Theme_ComboBox.thm ViewItem text/shadow use AltText / AltTextShadow on stone.
+			const bool hasAlt = m_theme.color("SF_CtrlTheme_Civ4_Control_Color_AltText", m_comboText, &m_comboTextAlpha);
+			const bool hasAltShadow = m_theme.color("SF_CtrlTheme_Civ4_Control_Color_AltTextShadow", m_comboShadow, &m_comboShadowAlpha);
+			m_theme.color("SF_CtrlTheme_Civ4_Control_Color_AltTextDisable", m_comboTextDisable, &m_comboTextDisableAlpha);
+			m_theme.color("SF_CtrlTheme_Civ4_Control_Color_AltTextShadowDisable", m_comboShadowDisable, &m_comboShadowDisableAlpha);
+			m_comboColoured = hasAlt || hasAltShadow || !m_comboBox[0].empty();
 			constexpr std::string_view scroll = "GFC_Control_StandardScroll_Style";
 			m_shaft = { m_theme.skin(scroll, "GFC_CtrlTheme_Bitmap_Control_Scroll_Skin_VShaft_Default"),
 				m_theme.skin(scroll, "GFC_CtrlTheme_Bitmap_Control_Scroll_Skin_HShaft_Default") };
@@ -742,11 +748,11 @@ namespace oc4::render
 				const bool themed = it.kind == Kind::Button && themedButton(o, it, int(i), hot, it.state);
 				// (a pull down in the theme's look: its box, and its button at the right)
 				const bool combo = it.kind == Kind::Dropdown && !m_comboBox[0].empty() && w > 30;
+				const float comboBtnW = combo ? std::min(25.0f, w / 3) : 0.0f;
 				if (combo)
 				{
-					const float bw = std::min(25.0f, w / 3);
-					Theme::draw(o, m_comboBox[hot && !m_comboBox[1].empty() ? 1 : 0], x0, y0, x1 - bw, y1, alpha);
-					Theme::draw(o, m_comboButton[hot && !m_comboButton[1].empty() ? 1 : 0], x1 - bw, y0, x1, y1, alpha);
+					Theme::draw(o, m_comboBox[hot && !m_comboBox[1].empty() ? 1 : 0], x0, y0, x1 - comboBtnW, y1, alpha);
+					Theme::draw(o, m_comboButton[hot && !m_comboButton[1].empty() ? 1 : 0], x1 - comboBtnW, y0, x1, y1, alpha);
 				}
 				else if (!themed)
 				{
@@ -760,21 +766,32 @@ namespace oc4::render
 					tx = x0 + h + 2;
 				const std::wstring text = widen(it.text);
 				const float size = m_sizes[2], ty = y0 + (h - o.richHeight(text, 4096, size, false)) / 2;
-				// (a themed button's label in its colours: dark on stone, light shadow)
+				// (a themed button's or dropdown's label in its colours: dark on stone, light shadow)
 				const Theme::Button* look = themed && m_theme.loaded() ? m_theme.button(it.style) : nullptr;
 				const size_t st = !it.enabled ? 3 : hot ? 1 : 0;
-				Color colour = it.interactive && hot && !look ? kHot : kText;
+				Color colour = it.interactive && hot && !look && !combo ? kHot : kText;
 				float a = it.kind == Kind::Edit && !it.enabled ? 0.45f * alpha : alpha;
 				if (look && look->coloured)
 				{
 					colour = look->text[st];
-					a = look->textAlpha[st];
+					a = look->textAlpha[st] * alpha;
 					o.setShadow(look->shadow[st], look->shadowAlpha[st]);
 				}
+				else if (combo && m_comboColoured)
+				{
+					colour = it.enabled ? m_comboText : m_comboTextDisable;
+					a = (it.enabled ? m_comboTextAlpha : m_comboTextDisableAlpha) * alpha;
+					o.setShadow(it.enabled ? m_comboShadow : m_comboShadowDisable,
+						it.enabled ? m_comboShadowAlpha : m_comboShadowDisableAlpha);
+				}
+				if (combo)
+					o.clip(x0 + 4, y0, x1 - comboBtnW - 3, y1);
 				if (it.kind == Kind::Button && it.texture.empty())
 					o.richText(text, (x0 + x1) / 2, ty, size, false, colour, a, Overlay::Align::Center);
 				else
 					o.richText(text, tx, ty, size, false, colour, a);
+				if (combo)
+					o.unclip();
 				o.resetShadow();
 				if (it.kind == Kind::Dropdown && !combo)
 					o.text(L"\x25BE", x1 - 14, y0 + h / 2 - 9, 13, kText, alpha);

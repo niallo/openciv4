@@ -117,8 +117,6 @@ def _draw():
 	screen.addPanel('MenuTitleBar', u'', u'', True, False, 0, 0, W, 56, _cpe.PanelStyles.PANEL_STYLE_TOPBAR)
 	screen.setLabel('MenuTitle', 'Background', u'<font=4b>' + _state['title'] + u'</font>', 1 << 2, W / 2, 14, 0,
 		_cpe.FontTypes.TITLE_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
-	screen.setLabel('MenuVersion', 'Background', u'<font=1>openciv4 - temporary menu</font>', 1 << 1, W - 12, H - 24, 0,
-		_cpe.FontTypes.SMALL_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
 	{'main': _mainPage, 'new': _newPage, 'custom': _customPage, 'load': _loadPage, 'multi': _multiPage, 'mods': _modsPage}[_state['page']](screen, W, H)
 
 
@@ -622,7 +620,7 @@ def _customPage(screen, W, H):
 	lastOpen = max([p for p, s in enumerate(slots) if s['status'] != 'closed'] + [0])
 	shown = min(len(slots), lastOpen + 2)
 	px, pw = x + 20, w - 40
-	ptop = y + 50
+	ptop = y + 66
 	# (the rows give way to the options below: their check boxes need perColumn rows)
 	options = _gameOptions()
 	box = 20
@@ -647,6 +645,10 @@ def _customPage(screen, W, H):
 	cols = [px + 8]
 	for wd in widths[:-1]:
 		cols.append(cols[-1] + wd + gap)
+	colTitles = (_t('TXT_KEY_MAIN_MENU_PLAYER', u'Player'), _t('TXT_KEY_PITBOSS_TEAM', u'Team'),
+		_t('TXT_KEY_PITBOSS_LEADER', u'Leader'), u'Civilization', _t('TXT_KEY_PITBOSS_DIFFICULTY', u'Difficulty'))
+	for ci, title in enumerate(colTitles):
+		_label(screen, 'CGColHeader%d' % ci, u'<color=229,207,161>%s</color>' % title.upper(), cols[ci] + 4, y + 44, '1b')
 	anyCiv = _leadAnyCiv(c)
 	human, ai = _civs(True), _civs(False)
 	aiHandicap = gc.getHandicapInfo(gc.getDefineINT('AI_HANDICAP')).getDescription()

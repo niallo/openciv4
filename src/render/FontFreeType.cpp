@@ -198,6 +198,7 @@ namespace oc4::render
 			FT_Long index = 0;
 			bool bold = false, italic = false;
 		};
+		std::vector<fs::path> extraFolders;
 		std::multimap<std::wstring, File> files; // by family, lower case
 		bool scanned = false;
 		struct Face
@@ -217,31 +218,40 @@ namespace oc4::render
 		std::vector<Face> faces;
 		std::map<std::tuple<std::wstring, bool, bool>, int> byName;
 
+		void scanFolder(const fs::path& folder)
+		{
+			std::error_code ec;
+			if (!fs::is_directory(folder, ec))
+				return;
+			for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec))
+			{
+				const std::wstring ext = lower(it->path().extension().wstring());
+				if (ec || (ext != L".ttf" && ext != L".otf" && ext != L".ttc"))
+					continue;
+				FT_Face f = nullptr;
+				if (FT_New_Face(library, it->path().string().c_str(), -1, &f) != 0)
+					continue;
+				const FT_Long count = f->num_faces;
+				FT_Done_Face(f);
+				for (FT_Long i = 0; i < count; ++i)
+				{
+					if (FT_New_Face(library, it->path().string().c_str(), i, &f) != 0)
+						continue;
+					if (f->family_name)
+						files.emplace(lower(widenAscii(f->family_name)),
+							File{ it->path(), i, (f->style_flags & FT_STYLE_FLAG_BOLD) != 0, (f->style_flags & FT_STYLE_FLAG_ITALIC) != 0 });
+					FT_Done_Face(f);
+				}
+			}
+		}
+
 		void scan()
 		{
 			scanned = true;
-			std::error_code ec;
+			for (const fs::path& folder : extraFolders)
+				scanFolder(folder);
 			for (const fs::path& folder : fontFolders())
-				for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec))
-				{
-					const std::wstring ext = lower(it->path().extension().wstring());
-					if (ec || (ext != L".ttf" && ext != L".otf" && ext != L".ttc"))
-						continue;
-					FT_Face f = nullptr;
-					if (FT_New_Face(library, it->path().string().c_str(), -1, &f) != 0)
-						continue;
-					const FT_Long count = f->num_faces;
-					FT_Done_Face(f);
-					for (FT_Long i = 0; i < count; ++i)
-					{
-						if (FT_New_Face(library, it->path().string().c_str(), i, &f) != 0)
-							continue;
-						if (f->family_name)
-							files.emplace(lower(widenAscii(f->family_name)),
-								File{ it->path(), i, (f->style_flags & FT_STYLE_FLAG_BOLD) != 0, (f->style_flags & FT_STYLE_FLAG_ITALIC) != 0 });
-						FT_Done_Face(f);
-					}
-				}
+				scanFolder(folder);
 		}
 
 		int make(const std::wstring& family, bool bold, bool italic, bool orDefault)
@@ -335,6 +345,18 @@ namespace oc4::render
 		for (auto& f : m->faces)
 			FT_Done_Face(f.face);
 		FT_Done_FreeType(m->library);
+	}
+
+	void Fonts::addSearchPath(const std::filesystem::path& folder)
+	{
+		if (folder.empty())
+			return;
+		m->extraFolders.push_back(folder);
+		if (m->scanned)
+		{
+			m->scanFolder(folder);
+			m->byName.clear();
+		}
 	}
 
 	int Fonts::face(const std::wstring& family, bool bold, bool italic) { return m->make(family, bold, italic, true); }

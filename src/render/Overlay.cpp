@@ -163,7 +163,20 @@ namespace oc4::render
 								auto [start, target] = std::move(openLinks.back());
 								openLinks.pop_back();
 								if (links && out.size() > start && !target.empty())
-									links->push_back({ std::move(target), start, out.size() - start });
+								{
+									std::string lowerTarget = target;
+									for (char& ch : lowerTarget)
+										ch = char(std::tolower(static_cast<unsigned char>(ch)));
+									if (lowerTarget == "literal")
+									{
+										target.clear();
+										for (size_t k = start; k < out.size(); ++k)
+											if (out[k] < 128)
+												target += char(out[k]);
+									}
+									if (!target.empty())
+										links->push_back({ std::move(target), start, out.size() - start });
+								}
 							}
 						}
 						else if (tag.starts_with(L"link="))

@@ -64,7 +64,8 @@ namespace oc4::render
 
 		// The characters of marked up text and the runs of their styles.
 		std::wstring parseMarkup(std::wstring_view s, float size, bool bold, const std::array<float, 5>& sizes, std::vector<TextSpan>& spans,
-			std::vector<TextInline>& inlines, std::vector<std::string>& art, std::vector<Overlay::ParsedLink>* links = nullptr)
+			std::vector<TextInline>& inlines, std::vector<std::string>& art, std::vector<Overlay::ParsedLink>* links = nullptr,
+			ButtonArt* buttonArt = nullptr)
 		{
 			struct Look
 			{
@@ -141,9 +142,36 @@ namespace oc4::render
 							const Look& l = looks.back();
 							float h = l.size * 1.25f, w = h;
 							if (const size_t at = tag.find(L"size="); at != std::wstring_view::npos)
-								w = h = std::max(float(std::wcstol(lowered.c_str() + at + 5, nullptr, 10)) * l.size / 12, 4.0f);
+							{
+								const wchar_t* p = lowered.c_str() + at + 5;
+								if (*p == L'(')
+									++p;
+								wchar_t* next = nullptr;
+								const long sw = std::wcstol(p, &next, 10);
+								if (next > p)
+								{
+									long sh = sw;
+									if (*next == L',')
+									{
+										wchar_t* next2 = nullptr;
+										const long v2 = std::wcstol(next + 1, &next2, 10);
+										if (next2 > next + 1)
+											sh = v2;
+									}
+									const float scale = l.size / 12.0f;
+									w = std::max(float(sw) * scale, 1.0f);
+									h = std::max(float(sh) * scale, 1.0f);
+								}
+							}
 							else if (name.starts_with("font:"))
 								w = h * 21 / 20; // (the font's cells)
+							else if (const ButtonArt::Icon* ic = buttonArt ? buttonArt->icon(name) : nullptr; ic && ic->width > 0 && ic->height > 0)
+							{
+								// Retail GTML (0x006c696b): <img=...> without size= uses native pixel dimensions
+								// (e.g. BULL ACO 1x9..10x9 combat odds bar pieces).
+								w = float(ic->width);
+								h = float(ic->height);
+							}
 							spans.push_back({ out.size(), 1, TextStyle{ l.size, l.bold, l.italic, l.underline, 0 } });
 							inlines.push_back({ out.size(), w, h });
 							art.push_back(std::move(name));
@@ -609,7 +637,7 @@ namespace oc4::render
 			if (markup)
 			{
 				std::vector<ParsedLink> parsedLinks;
-				const std::wstring plain = parseMarkup(text, size, bold, m_sizes, spans, l.inlines, l.art, &parsedLinks);
+				const std::wstring plain = parseMarkup(text, size, bold, m_sizes, spans, l.inlines, l.art, &parsedLinks, m_art);
 				l.laid = layOut(m_fonts, m_family, plain, spans, l.inlines, maxWidth);
 				if (!parsedLinks.empty() && !plain.empty())
 				{

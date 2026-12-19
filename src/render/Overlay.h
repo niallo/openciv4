@@ -94,7 +94,14 @@ namespace oc4::render
 		float richHeight(std::wstring_view markup, float maxWidth, float size, bool bold);
 		// The pictures inside marked up text (<img=art size=16>, the game font's icons as
 		// <img=font:code>): drawn from the art, none without it.
-		void setArt(ButtonArt* art) { m_art = art; }
+		void setArt(ButtonArt* art)
+		{
+			if (m_art != art)
+			{
+				m_art = art;
+				m_layouts.clear();
+			}
+		}
 		// (an inline picture drawn: by its art, the top left and size of its place)
 		void drawInline(const std::string& art, float x, float y, float width, float height);
 		// The art (a DDS or TGA of its own, as drawInline's) stretched over the rectangle, its

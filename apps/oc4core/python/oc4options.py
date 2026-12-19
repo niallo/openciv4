@@ -48,6 +48,7 @@ _profile = {
 	'graphicsLevel': 0, 'renderQuality': 0, 'globeView': 0, 'movieQuality': 0, 'mainMenu': 0, 'antiAliasing': 0, 'uiScale': 0,
 	'speakers': '', 'musicPath': '', 'voice': False,
 	'wasdPan': False, 'autoEndTurn': False, 'edgeScroll': True, 'keepAttacker': False, 'bloom': False,
+	'grid': False, 'yields': False, 'resources': False, 'scores': True, 'bareMap': False,
 }
 
 
@@ -79,7 +80,8 @@ def _load():
 					_profile['nosound'][parts[1]] = value == '1'
 				elif parts[0] in ('graphic', 'player'):
 					_profile[parts[0]][int(parts[1])] = value == '1'
-				elif parts[0] in ('clock', 'hours24', 'voice', 'wasdPan', 'autoEndTurn', 'edgeScroll', 'keepAttacker', 'bloom'):
+				elif parts[0] in ('clock', 'hours24', 'voice', 'wasdPan', 'autoEndTurn', 'edgeScroll', 'keepAttacker', 'bloom',
+						'grid', 'yields', 'resources', 'scores', 'bareMap'):
 					_profile[parts[0]] = value == '1'
 				elif parts[0] in ('graphicsLevel', 'renderQuality', 'globeView', 'movieQuality', 'mainMenu', 'antiAliasing', 'uiScale'):
 					_profile[parts[0]] = int(value)
@@ -98,7 +100,8 @@ def _save():
 	lines = []
 	for key in ('name', 'speakers', 'musicPath'):
 		lines.append('%s=%s' % (key, _profile[key]))
-	for key in ('clock', 'hours24', 'voice', 'wasdPan', 'autoEndTurn', 'edgeScroll', 'keepAttacker', 'bloom'):
+	for key in ('clock', 'hours24', 'voice', 'wasdPan', 'autoEndTurn', 'edgeScroll', 'keepAttacker', 'bloom',
+			'grid', 'yields', 'resources', 'scores', 'bareMap'):
 		lines.append('%s=%d' % (key, 1 if _profile[key] else 0))
 	for key in ('graphicsLevel', 'renderQuality', 'globeView', 'movieQuality', 'mainMenu', 'antiAliasing', 'uiScale'):
 		lines.append('%s=%d' % (key, _profile[key]))
@@ -438,11 +441,26 @@ class _UserProfile(object):
 	def wasClockJustTurnedOn(self): return False
 	def setClockJustTurnedOn(self, b): pass
 
-	# the map's toggles by the minimap, as they start
-	def getGrid(self): return False
-	def getMap(self): return False
-	def getYields(self): return False
-	def getScores(self): return True
+	# the map's toggles by the minimap, persisted in profile.ini like retail CyUserProfile
+	def getGrid(self): return bool(_profile['grid'])
+	def getMap(self): return bool(_profile['bareMap'])
+	def getYields(self): return bool(_profile['yields'])
+	def getScores(self): return bool(_profile['scores'])
+
+
+def getMapLayers():
+	"""Returns saved minimap display toggles: (grid, yields, resources, scores, bareMap)."""
+	return (bool(_profile['grid']), bool(_profile['yields']), bool(_profile['resources']),
+		bool(_profile['scores']), bool(_profile['bareMap']))
+
+
+def setMapLayers(grid, yields, resources, scores, bareMap):
+	"""Persists minimap display toggles to profile.ini whenever the player switches them."""
+	vals = (bool(grid), bool(yields), bool(resources), bool(scores), bool(bareMap))
+	if vals == getMapLayers():
+		return
+	_profile['grid'], _profile['yields'], _profile['resources'], _profile['scores'], _profile['bareMap'] = vals
+	_save()
 
 
 def _volumeAccessors():

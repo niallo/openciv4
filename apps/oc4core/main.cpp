@@ -706,6 +706,47 @@ namespace
 		};
 		const float cameraNearest = cameraPlots("CAMERA_MIN_DISTANCE", 700), cameraStart = cameraPlots("CAMERA_START_DISTANCE", 2200),
 			cameraTop = std::max(cameraPlots("CAMERA_SMALLEST_MAX_DISTANCE", 7000), cameraNearest + 1);
+		// Retail CyUserProfile persistence for minimap display toggles (Grid, Yields, Resources, Scores, Bare Map).
+		std::array<bool, 5> lastPersistedLayers{ false, false, false, true, false };
+		const bool persistLayers = opt.viewSeconds <= 0;
+		const auto restoreSavedLayers = [&] {
+			if (!persistLayers)
+				return;
+			try
+			{
+				const pybind11::tuple saved = pybind11::module_::import("oc4options").attr("getMapLayers")().cast<pybind11::tuple>();
+				if (saved.size() == 5)
+				{
+					const bool grid = saved[0].cast<bool>();
+					const bool yields = saved[1].cast<bool>();
+					const bool resources = saved[2].cast<bool>();
+					const bool scores = saved[3].cast<bool>();
+					const bool bare = saved[4].cast<bool>();
+					utility.engine().grid = grid;
+					ui.showYields = yields;
+					utility.engine().resourceLayer = resources;
+					if (resources)
+					{
+						std::vector<CvGlobeLayerData> layers;
+						GC.getGame().getGlobeLayers(layers);
+						for (size_t idx = 0; idx < layers.size(); ++idx)
+							if (layers[idx].m_strName == "RESOURCES")
+							{
+								utility.engine().globeLayer = int(idx);
+								++utility.engine().globeVersion;
+								break;
+							}
+					}
+					if (ui.isScoresVisible() != scores)
+						ui.toggleScoresVisible();
+					ui.bareMap = bare;
+					lastPersistedLayers = { grid, yields, resources, scores, bare };
+				}
+			}
+			catch (...)
+			{
+			}
+		};
 		const auto hear = [&] {
 			const auto look = window.look();
 			const float closeness = std::clamp((cameraTop - look.distance) / (cameraTop - cameraNearest), 0.0f, 1.0f);
@@ -718,6 +759,22 @@ namespace
 			window.setMessages(std::move(lines));
 			// (and what the game's controls show of the map)
 			window.setLayers({ ui.showYields, utility.engine().resourceLayer, utility.engine().unitLayer, ui.bareMap, utility.engine().grid });
+			if (persistLayers)
+			{
+				const std::array<bool, 5> cur{ utility.engine().grid.load(), ui.showYields.load(),
+					utility.engine().resourceLayer.load(), ui.isScoresVisible(), ui.bareMap.load() };
+				if (cur != lastPersistedLayers)
+				{
+					lastPersistedLayers = cur;
+					try
+					{
+						pybind11::module_::import("oc4options").attr("setMapLayers")(cur[0], cur[1], cur[2], cur[3], cur[4]);
+					}
+					catch (...)
+					{
+					}
+				}
+			}
 			const auto option = [&](const char* type) {
 				const int i = GC.getInfoTypeForString(type, true);
 				return i >= 0 && utility.getGraphicOption(static_cast<GraphicOptionTypes>(i));
@@ -850,6 +907,7 @@ namespace
 			utility.forceNoEdgeScroll();
 		window.setEdgeScroll(utility.edgeScroll());
 		window.setUiScale(utility.uiScale());
+		restoreSavedLayers();
 		if (!opt.ownInterface && !screens.start(int(window.width()), int(window.height())))
 			std::printf("  the game's interface did not start: the host's own\n");
 		int preparedTurn = -1;

@@ -1355,6 +1355,7 @@ namespace oc4::host
 			v.riverEast = plot->isWOfRiver();
 			v.revealed = active == NO_TEAM || plot->isRevealed(active, false);
 			v.visible = active == NO_TEAM || plot->isVisible(active, false);
+			v.worked = plot->isVisibleWorked();
 			if (v.revealed)
 				shownYields(*plot, i, everything, active, v.yields);
 

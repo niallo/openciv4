@@ -146,6 +146,7 @@ namespace oc4::render
 		uint8_t featureVariety = 0;
 		bool water = false, hills = false, peak = false;
 		bool revealed = true, visible = true; // to the active team
+		bool worked = false; // CvPlot::isVisibleWorked(): worked by the active team (or debug mode)
 		bool riverSouth = false, riverEast = false; // a river along the plot's south / east edge
 		uint8_t bonusState = 0; // the resource's look (CvPlot::getVisibleBonusState): 1 not improved, 2 improved, 3 improved and worked
 		uint8_t improvementState = 0; // the improvement's (CvPlot::getVisibleImprovementState): 2 not worked, 3 worked (its KFM's NotWorked / On)

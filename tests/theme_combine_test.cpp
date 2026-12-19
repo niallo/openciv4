@@ -330,16 +330,29 @@ skin Skin_ColorKey_Plain
 		check(!MapWindow::yieldAtlasCellRect(16, 64, 1024).valid, "yieldAtlasCellRect rejects index 16");
 		check(!MapWindow::yieldAtlasCellRect(0, 64, 512).valid, "yieldAtlasCellRect rejects short atlas");
 
+		// Retail CvPlot::getSymbolSize() and CvPlot::updateSymbolDisplay() scale & alpha tiers.
+		check(near(MapWindow::yieldSymbolSize(false, false), 0.8f), "world unworked symbol size is 0.8");
+		check(near(MapWindow::yieldSymbolSize(false, true), 1.2f), "world worked symbol size is 1.2");
+		check(near(MapWindow::yieldSymbolSize(true, false), 1.2f), "city unworked symbol size is 1.2");
+		check(near(MapWindow::yieldSymbolSize(true, true), 1.6f), "city worked symbol size is 1.6");
+		check(near(MapWindow::yieldSymbolAlpha(false, false), 0.6f), "world unworked alpha is 0.6");
+		check(near(MapWindow::yieldSymbolAlpha(false, true), 0.8f), "world worked alpha is 0.8");
+		check(near(MapWindow::yieldSymbolAlpha(true, false), 0.8f), "city unworked alpha is 0.8");
+		check(near(MapWindow::yieldSymbolAlpha(true, true), 1.0f), "city worked alpha is 1.0");
+
 		// World-space projected tile size scales inversely with camera distance (clipW) and
-		// proportionally with UI viewport height.
+		// proportionally with UI viewport height, and matches retail Symbols_*.nif 50/180 quad ratio.
 		const float worldTilePx = MapWindow::projectedTileScreenSize(1.0f, 18.0f, 0.61f, 900.0f);
 		const float cityTilePx = MapWindow::projectedTileScreenSize(1.0f, 7.5f, 0.61f, 900.0f);
 		check(cityTilePx > worldTilePx * 2.0f, "city-screen zoom projects significantly larger tile than world map");
-		const float worldIcon = MapWindow::yieldCellSizeForTile(worldTilePx);
-		const float cityIcon = MapWindow::yieldCellSizeForTile(cityTilePx);
-		check(cityIcon > worldIcon && cityIcon >= 24.0f, "yield icon size scales up proportionally in city screen");
-		check(MapWindow::yieldCellSizeForTile(5.0f) >= 18.0f, "yield icon size clamps lower bound");
-		check(MapWindow::yieldCellSizeForTile(1000.0f) <= 56.0f, "yield icon size clamps upper bound");
+		const float worldUnworked = MapWindow::yieldCellSizeForTile(worldTilePx, MapWindow::yieldSymbolSize(false, false));
+		const float worldWorked = MapWindow::yieldCellSizeForTile(worldTilePx, MapWindow::yieldSymbolSize(false, true));
+		const float cityUnworked = MapWindow::yieldCellSizeForTile(cityTilePx, MapWindow::yieldSymbolSize(true, false));
+		const float cityWorked = MapWindow::yieldCellSizeForTile(cityTilePx, MapWindow::yieldSymbolSize(true, true));
+		check(near(worldWorked, worldUnworked * 1.5f, 1e-2f), "world worked yields are 1.5x larger than unworked");
+		check(cityWorked > cityUnworked && cityUnworked > worldWorked, "city screen worked > unworked > world worked");
+		check(MapWindow::yieldCellSizeForTile(5.0f, 0.8f) >= 10.0f, "yield icon size clamps lower bound");
+		check(MapWindow::yieldCellSizeForTile(1000.0f, 1.6f) <= 84.0f, "yield icon size clamps upper bound");
 	}
 
 	// GTML <link=...> parsing and UiLayer hit-testing / click delivery.

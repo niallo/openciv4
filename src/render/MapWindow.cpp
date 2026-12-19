@@ -2170,12 +2170,14 @@ namespace oc4::render
 						workedPlots.insert({ normalizePlotCoord(m.x, map.width, map.wrapX), normalizePlotCoord(m.y, map.height, map.wrapY) });
 			}
 			const XMMATRIX vp = viewProjection();
-			const auto toScreen = [&](float wx, float wy, float lift, float& sx, float& sy, float* outClipW = nullptr) {
+			const auto toScreen = [&](float wx, float wy, float lift, float& sx, float& sy, float* outClipW = nullptr, bool clampWater = false) {
 				if (const Vec3 size = view->worldSize(); map.wrapX && size.x > 0)
 					while (std::abs(wx - camera.target.x) > size.x / 2)
 						wx += wx < camera.target.x ? size.x : -size.x;
+				const float groundZ = view->groundHeight(wx, wy);
+				const float wz = (clampWater ? std::max(groundZ, 0.0f) : groundZ) + lift;
 				XMFLOAT4 c;
-				XMStoreFloat4(&c, XMVector4Transform(XMVectorSet(wx, wy, view->groundHeight(wx, wy) + lift, 1), vp));
+				XMStoreFloat4(&c, XMVector4Transform(XMVectorSet(wx, wy, wz, 1), vp));
 				if (c.w <= 0)
 					return false;
 				if (outClipW)
@@ -2196,58 +2198,71 @@ namespace oc4::render
 				bubbleSides.assign(map.plots.size(), 0);
 			if (low && showYields)
 				// Draw yields back-to-front (north to south) so closer tiles never get covered by farther ones.
+				// Retail CvYieldSymbol::updatePosition (0x00609a00) + CvPlot::getSymbolSize/updateSymbolDisplay:
+				// - World anchor: (plotCenterX, plotCenterY - 40/180 * plot, max(groundZ, waterZ) + 6/180 * plot)
+				// - Symbols_1/2/3.nif quads: 50x50 world units extending upward [0, +50], horizontal center step 35 (0.70 * cell)
+				// - Scale: 0.8 (world unworked), 1.2 (world worked / city unworked), 1.6 (city worked)
+				// - Alpha: 0.6 (world unworked), 0.8 (world worked / city unworked), 1.0 (city worked)
 				for (int y = map.height - 1; y >= 0; --y)
 					for (int x = 0; x < map.width; ++x)
 					{
 						const PlotView& p = map.plots[size_t(x) + size_t(y) * size_t(map.width)];
 						if (view->options.fog && !p.revealed)
 							continue;
-						float sx = 0, sy = 0, clipW = 0;
-						if (!toScreen((float(x) + 0.5f) * plot(), (float(y) + 0.5f) * plot(), 0, sx, sy, &clipW))
+						if (cityView && activeCityX >= 0 && activeCityY >= 0 &&
+							!inCityBfc(x, y, activeCityX, activeCityY, map.width, map.height, map.wrapX, map.wrapY))
 							continue;
-						float yieldAlpha = cityView ? 1.0f : 0.88f;
-						if (cityView && activeCityX >= 0 && activeCityY >= 0)
-						{
-							if (!inCityBfc(x, y, activeCityX, activeCityY, map.width, map.height, map.wrapX, map.wrapY))
-								continue;
-							yieldAlpha = workedPlots.contains({ x, y }) ? 1.0f : 0.45f;
-						}
+						const bool worked = (cityView && activeCityX >= 0 && activeCityY >= 0) ? workedPlots.contains({ x, y }) : p.worked;
+						const float symbolSize = MapWindow::yieldSymbolSize(cityView, worked);
+						const float yieldAlpha = MapWindow::yieldSymbolAlpha(cityView, worked);
+						constexpr float kRetailOffsetYOverPlot = -40.0f / 180.0f;
+						constexpr float kRetailLiftZOverPlot = 6.0f / 180.0f;
+						float sx = 0, sy = 0, clipW = 0;
+						if (!toScreen((float(x) + 0.5f) * plot(), (float(y) + 0.5f + kRetailOffsetYOverPlot) * plot(),
+							kRetailLiftZOverPlot * plot(), sx, sy, &clipW, true))
+							continue;
 						const float tilePx = MapWindow::projectedTileScreenSize(plot(), clipW, camera.fovY, overlay->screenHeight());
 						if (yieldAtlas)
 						{
 							std::array<std::vector<MapWindow::YieldStack>, 3> columns;
 							int activeCols = 0;
+							size_t maxLayers = 0;
 							for (int k = 0; k < 3; ++k)
 							{
 								if (p.yields[k] > 0)
 								{
 									columns[size_t(k)] = MapWindow::decomposeYield(k, p.yields[k]);
 									if (!columns[size_t(k)].empty())
+									{
 										++activeCols;
+										maxLayers = std::max(maxLayers, columns[size_t(k)].size());
+									}
 								}
 							}
 							if (activeCols > 0)
 							{
-								const float cellSize = MapWindow::yieldCellSizeForTile(tilePx);
-								const float colStep = cellSize * 0.72f;
-								const float rowStep = cellSize * 0.68f;
+								const float cellSize = MapWindow::yieldCellSizeForTile(tilePx, symbolSize);
+								const float colStep = cellSize * (35.0f / 50.0f);
 								const float startX = sx - colStep * 0.5f * float(activeCols - 1);
-								int colIdx = 0;
-								for (int k = 0; k < 3; ++k)
+								// Billboard quad spans [0, +50] upward from anchor in Symbols_1/2/3.nif.
+								const float baseCy = sy - cellSize * 0.5f;
+								const float half = cellSize * 0.5f;
+								for (size_t layer = 0; layer < maxLayers; ++layer)
 								{
-									const auto& stacks = columns[size_t(k)];
-									if (stacks.empty())
-										continue;
-									const float cx = startX + colStep * float(colIdx++);
-									const float startY = sy - rowStep * 0.5f * float(int(stacks.size()) - 1);
-									for (size_t sIdx = 0; sIdx < stacks.size(); ++sIdx)
+									const float cy = baseCy - cellSize * 0.28f * float(layer);
+									int colIdx = 0;
+									for (int k = 0; k < 3; ++k)
 									{
+										const auto& stacks = columns[size_t(k)];
+										if (stacks.empty())
+											continue;
+										const float cx = startX + colStep * float(colIdx++);
+										if (layer >= stacks.size())
+											continue;
 										const MapWindow::YieldAtlasRect rect = MapWindow::yieldAtlasCellRect(
-											stacks[sIdx].atlasIndex, yieldAtlas->width, yieldAtlas->height);
+											stacks[layer].atlasIndex, yieldAtlas->width, yieldAtlas->height);
 										if (!rect.valid)
 											continue;
-										const float cy = startY + rowStep * float(sIdx);
-										const float half = cellSize * 0.5f;
 										overlay->imagePart(yieldAtlas->key, yieldAtlas->bgra, yieldAtlas->width, yieldAtlas->height, 1,
 											cx - half, cy - half, cx + half, cy + half,
 											rect.sx0, rect.sy0, rect.sx1, rect.sy1, yieldAlpha);
@@ -2257,12 +2272,12 @@ namespace oc4::render
 						}
 						else
 						{
-							// Fallback when yields.dds is absent: scaled GameFont glyphs sized to stay inside the tile.
+							// Fallback when vertical_symbols.dds is absent: scaled GameFont glyphs sized to stay inside the tile.
 							// Note: Overlay draws inline <img=font:...> at size * 1.25, so 0.13 * tilePx yields ~0.16 * tilePx icons.
-							const float size = std::clamp(tilePx * 0.13f, 10.0f, 24.0f);
+							const float size = std::clamp(tilePx * 0.11f * symbolSize, 9.0f, 28.0f);
 							const int activeRows = int(p.yields[0] > 0) + int(p.yields[1] > 0) + int(p.yields[2] > 0);
 							const float lineStep = size * 1.05f;
-							float ry = sy - lineStep * 0.5f * float(activeRows);
+							float ry = sy - lineStep * float(activeRows);
 							for (int k = 0; k < 3; ++k)
 							{
 								const int n = p.yields[k];
@@ -3078,11 +3093,26 @@ namespace oc4::render
 		return plotWorldSize * screenHeightUi / (2.0f * clipW * halfTan);
 	}
 
-	float MapWindow::yieldCellSizeForTile(float tileScreenSize)
+	float MapWindow::yieldSymbolSize(bool cityView, bool worked)
+	{
+		if (worked)
+			return cityView ? 1.6f : 1.2f;
+		return cityView ? 1.2f : 0.8f;
+	}
+
+	float MapWindow::yieldSymbolAlpha(bool cityView, bool worked)
+	{
+		if (cityView)
+			return worked ? 1.0f : 0.8f;
+		return worked ? 0.8f : 0.6f;
+	}
+
+	float MapWindow::yieldCellSizeForTile(float tileScreenSize, float symbolSize)
 	{
 		if (tileScreenSize <= 0.0f)
 			return 18.0f;
-		return std::clamp(tileScreenSize * 0.34f, 18.0f, 56.0f);
+		constexpr float kRetailQuadOverPlot = 50.0f / 180.0f;
+		return std::clamp(tileScreenSize * kRetailQuadOverPlot * symbolSize, 10.0f, 84.0f);
 	}
 
 	MapWindow::YieldAtlasRect MapWindow::yieldAtlasCellRect(int atlasIndex, uint32_t texWidth, uint32_t texHeight)

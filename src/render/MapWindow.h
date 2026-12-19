@@ -313,7 +313,9 @@ namespace oc4::render
 		};
 		static std::vector<YieldStack> decomposeYield(int yieldType, int amount, int maxStack = kMaxYieldStack);
 		static float projectedTileScreenSize(float plotWorldSize, float clipW, float fovY, float screenHeightUi);
-		static float yieldCellSizeForTile(float tileScreenSize);
+		static float yieldSymbolSize(bool cityView, bool worked);
+		static float yieldSymbolAlpha(bool cityView, bool worked);
+		static float yieldCellSizeForTile(float tileScreenSize, float symbolSize = 1.2f);
 		static YieldAtlasRect yieldAtlasCellRect(int atlasIndex, uint32_t texWidth, uint32_t texHeight);
 		void setWorldBuilder(bool on);
 

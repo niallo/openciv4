@@ -1267,7 +1267,7 @@ class CyGInterfaceScreen(object):
 
 	def addDropDownBoxGFC(self, szName, iX, iY, iWidth, eWidgetType=-1, iData1=-1, iData2=-1, eFontType=1):
 		w = self._s.add(szName, 'dropdown')
-		w.x, w.y, w.w, w.h, w.items = int(iX), int(iY), int(iWidth), 24, []
+		w.x, w.y, w.w, w.h, w.items = int(iX), int(iY), int(iWidth), 30, []
 		w.wt, w.d1, w.d2, w.font = _int(eWidgetType), _int(iData1), _int(iData2), _int(eFontType, 1)
 
 	def attachDropDownBoxGFC(self, szAttachTo, szName, bEnabled=True):

@@ -114,10 +114,13 @@ def _draw():
 		scale = max(W / 1024.0, H / 768.0)
 		w, h = int(1024 * scale), int(768 * scale)
 		screen.addDDSGFC('MenuBackground', art, (W - w) / 2, (H - h) / 2, w, h, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+	if _state['page'] == 'custom':
+		_customPage(screen, W, H)
+		return
 	screen.addPanel('MenuTitleBar', u'', u'', True, False, 0, 0, W, 56, _cpe.PanelStyles.PANEL_STYLE_TOPBAR)
 	screen.setLabel('MenuTitle', 'Background', u'<font=4b>' + _state['title'] + u'</font>', 1 << 2, W / 2, 14, 0,
 		_cpe.FontTypes.TITLE_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
-	{'main': _mainPage, 'new': _newPage, 'custom': _customPage, 'load': _loadPage, 'multi': _multiPage, 'mods': _modsPage}[_state['page']](screen, W, H)
+	{'main': _mainPage, 'new': _newPage, 'load': _loadPage, 'multi': _multiPage, 'mods': _modsPage}[_state['page']](screen, W, H)
 
 
 def _background():
@@ -608,10 +611,13 @@ def _customPage(screen, W, H):
 	gc = _gc()
 	c = _custom()
 	_state['customItems'] = items = {}
-	x, y = 20, 64
-	w, h = W - 40, H - 84
+	x, y = 20, 20
+	w, h = W - 40, H - 40
+	screen.addPanel('CGBackdrop', u'', u'', True, False, 0, 0, W, H, _cpe.PanelStyles.PANEL_STYLE_MAIN_BLACK50)
+	screen.setHitTest('CGBackdrop', _cpe.HitTestTypes.HITTEST_NOHIT)
 	screen.addPanel('CGPanel', u'', u'', True, False, x, y, w, h, _cpe.PanelStyles.PANEL_STYLE_MAIN)
 	_label(screen, 'CGHeader', _t('TXT_KEY_MAIN_MENU_CUSTOM_GAME', u'Custom Game').upper(), W / 2, y + 14, '3b', 1 << 2)
+	_label(screen, 'CGModTitle', u'<color=210,200,175>%s</color>' % _state['title'], x + 24, y + 16, 2, 1 << 0)
 	random = _t('TXT_KEY_MAIN_MENU_RANDOM', u'Random')
 	grey = lambda text: u'<color=160,160,160>%s</color>' % text
 
@@ -627,7 +633,7 @@ def _customPage(screen, W, H):
 	perColumn = (len(options) + 1) / 2
 	below = 80 + perColumn * (box + 1) + 16
 	# (more rows than fit at the smallest height: as many as fit, paged with the arrows)
-	fit = max(2, (y + h - 72 - 12 - ptop - below) / 26)
+	fit = max(2, (y + h - 72 - 12 - ptop - below) / 36)
 	first = 0
 	if shown > fit:
 		first = max(0, min(_state.get('customFirstRow', 0), shown - fit))
@@ -637,7 +643,7 @@ def _customPage(screen, W, H):
 		screen.enable('MenuRowsDown', first + fit < shown)
 	_state['customFirstRow'] = first
 	rows = range(first, min(shown, first + fit))
-	rowH = max(26, min(36, (y + h - 72 - 12 - ptop - below) / len(rows)))
+	rowH = max(36, min(42, (y + h - 72 - 12 - ptop - below) / len(rows)))
 	parts = [0.21, 0.14, 0.36, 0.145, 0.145] # status, team, leader, civilization, difficulty
 	gap = 8
 	inner = pw - 16 - gap * (len(parts) - 1)
@@ -656,16 +662,16 @@ def _customPage(screen, W, H):
 		slot = slots[p]
 		ry = ptop + (p - first) * rowH
 		screen.addPanel('CGRow%d' % p, u'', u'', True, False, px, ry, pw, rowH - 4, _cpe.PanelStyles.PANEL_STYLE_IN)
-		dy = ry + (rowH - 4 - 24) / 2
+		dy = ry + (rowH - 4 - 30) / 2
 		if p == 0:
-			_label(screen, 'CGHuman', _t('TXT_KEY_MAIN_MENU_HUMAN', u'Human'), cols[0] + 6, dy + 3)
+			_label(screen, 'CGHuman', _t('TXT_KEY_MAIN_MENU_HUMAN', u'Human'), cols[0] + 6, dy + 6)
 		else:
 			_pullDown(screen, 'CGStatus%d' % p, cols[0], dy, widths[0],
 				[(_t('TXT_KEY_MAIN_MENU_AI', u'AI'), 'ai'), (_t('TXT_KEY_MAIN_MENU_CLOSED', u'Closed'), 'closed')], slot['status'])
 			items['CGStatus%d' % p] = ('ai', 'closed')
 		if slot['status'] == 'closed':
 			for k, text in ((1, u'Team %d' % (p + 1)), (2, random), (3, random), (4, aiHandicap)):
-				_label(screen, 'CGClosed%d_%d' % (k, p), grey(text), cols[k] + 6, dy + 3)
+				_label(screen, 'CGClosed%d_%d' % (k, p), grey(text), cols[k] + 6, dy + 6)
 			continue
 		teams = [(u'Team %d' % (t + 1), t) for t in range(len(slots))]
 		_pullDown(screen, 'CGTeam%d' % p, cols[1], dy, widths[1], teams, slot['team'])
@@ -683,7 +689,7 @@ def _customPage(screen, W, H):
 			_pullDown(screen, 'CGhandicap', cols[4], dy, widths[4], handicaps, c['handicap'])
 			items['CGhandicap'] = [d for t, d in handicaps]
 		else:
-			_label(screen, 'CGDifficulty%d' % p, grey(aiHandicap), cols[4] + 6, dy + 3)
+			_label(screen, 'CGDifficulty%d' % p, grey(aiHandicap), cols[4] + 6, dy + 6)
 
 	# Settings, Options, Victories.
 	btop = ptop + len(rows) * rowH + 12
@@ -709,7 +715,7 @@ def _customPage(screen, W, H):
 	ctop = btop + 40
 
 	# Settings: labels right-aligned before their pull downs, the map script's options after.
-	labelX = bx[0] + max(int(bwidths[0] * 0.3), 96)
+	labelX = bx[0] + min(max(int(bwidths[0] * 0.28), 96), 130)
 	ddX, ddW = labelX + 10, bx[0] + bwidths[0] - labelX - 22
 	mapOptions, climate, sea = _mapOptions(c['map'])
 	rows = [('map', u'Map:', [(m, m) for m in _state['maps']], c['map'])]
@@ -722,11 +728,11 @@ def _customPage(screen, W, H):
 	for i, name, values, default, canRandom in mapOptions:
 		choices = [(t, v) for v, t in values] + (canRandom and [(random, -1)] or [])
 		rows.append(('MapOpt%d' % i, name, choices, chosen.get(i, default)))
-	sh = max(26, min(36, (bbottom - ctop - 8) / max(1, len(rows))))
+	sh = max(32, min(40, (bbottom - ctop - 8) / max(1, len(rows))))
 	for k, (key, label, choices, selected) in enumerate(rows):
 		ry = ctop + k * sh
 		name = key == 'map' and 'CGMap' or 'CG' + key
-		_label(screen, name + 'Label', label, labelX, ry + 3, 2, 1 << 1)
+		_label(screen, name + 'Label', label, labelX, ry + 6, 2, 1 << 1)
 		_pullDown(screen, name, ddX, ry, ddW, choices, selected)
 		items[name] = [d for t, d in choices]
 

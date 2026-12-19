@@ -11,8 +11,12 @@ namespace oc4::render
 	namespace
 	{
 		constexpr int kAtlasSize = 2048;
-		// (D2D's grayscale text contrast: the coverage of thin stems raised)
+		// Raise thin-stem coverage to match Windows DirectWrite/GDI glyph weight under FreeType.
+#ifdef _WIN32
 		constexpr float kTextContrast = 1.0f;
+#else
+		constexpr float kTextContrast = 1.85f;
+#endif
 
 		int32_t pixel(float v) { return int32_t(std::floor(v + 0.5f)); }
 
@@ -683,7 +687,10 @@ namespace oc4::render
 	void Overlay::drawLayout(const Layout& l, float x, float y, Color color, float alpha, bool shadow)
 	{
 		if (shadow)
-			drawGlyphs(l, x + 1, y + 1, m_shadow, alpha * m_shadowAlpha, false);
+		{
+			const float off = m_scale > 1.25f ? 0.75f : 1.0f;
+			drawGlyphs(l, x + off, y + off, m_shadow, alpha * m_shadowAlpha, false);
+		}
 		drawGlyphs(l, x, y, color, alpha, true);
 		m_inlineAlpha = alpha;
 		for (const LaidText::Picture& p : l.laid.pictures)

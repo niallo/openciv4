@@ -942,6 +942,16 @@ namespace
 			return best;
 		};
 		const auto press = [&](const render::MapWindow::KeyPress& k) {
+			// While the modal Save Game dialog is open, Enter confirms and Esc cancels/closes;
+			// all other non-modifier keys are absorbed so map/unit hotkeys never fire behind it.
+			if (screens.saveDialogUp())
+			{
+				if (k.key == render::key::Escape)
+					screens.escape();
+				else if (k.key == render::key::Return && !k.shift && !k.ctrl && !k.alt)
+					screens.submitSaveDialog();
+				return;
+			}
 			// In a talk the advisors' and the Civilopedia's keys still open them, over it, as the
 			// original's do (seen in Wine: F1, F5, F6, F8, F9, F12 from an AI's talk); the talk
 			// stays under them and has its keys back when they close.
@@ -1076,7 +1086,7 @@ namespace
 		// game: the program starts again for what comes next (Shift+F8: the quick save).
 		bool leave = false;
 		const fs::path saves = documentsFolder() / L"My Games" / L"Beyond the Sword" / L"Saves" / L"single";
-		const auto saved = [&](const fs::path& path) {
+		const auto saved = [&](const fs::path& path) -> std::string {
 			try
 			{
 				fs::create_directories(path.parent_path());
@@ -1084,14 +1094,19 @@ namespace
 				ui.addMessage(game.getActivePlayer(), true, -1, CvWString((L"Game saved: " + path.stem().wstring()).c_str()), "AS2D_GAMESAVED",
 					MESSAGE_TYPE_DISPLAY_ONLY, nullptr, NO_COLOR, -1, -1, false, false);
 				std::printf("  saved %s\n", utf8Path(path).c_str());
+				return {};
 			}
 			catch (const std::exception& e)
 			{
 				std::printf("  saving failed: %s\n", e.what());
+				return e.what();
 			}
 		};
+		utility.session.saveTo = [&](const std::string& utf8) -> std::string {
+			return saved(fs::path(std::u8string(utf8.begin(), utf8.end())));
+		};
 		utility.session.save = [&](SaveGameTypes) {
-			// (named as the original names one: the leader and the date)
+			// Default name matching retail: <Leader> <Date> (e.g. "Pacal II BC-3760").
 			const CvPlayerAI& p = CvPlayerAI::getPlayerNonInl(game.getActivePlayer());
 			CvWString date; // ("BC-4000", the game's date as saves name it)
 			CvGameTextMgr::GetInstance().setYearStr(date, game.getGameTurn(), true, game.getCalendar(), GC.getDefineINT("START_YEAR"), game.getGameSpeedType());
@@ -1099,7 +1114,8 @@ namespace
 			for (char& c : name)
 				if (c && std::strchr("\\/:*?\"<>|", c))
 					c = '_';
-			saved(saves / fs::path(std::u8string(name.begin(), name.end()) + u8".CivBeyondSwordSave"));
+			if (!screens.openSaveDialog(utf8Path(saves), name))
+				saved(saves / fs::path(std::u8string(name.begin(), name.end()) + u8".CivBeyondSwordSave"));
 		};
 		const fs::path quick = saves / L"quick" / L"QuickSave.CivBeyondSwordSave";
 		utility.session.quickSave = [&] { saved(quick); };

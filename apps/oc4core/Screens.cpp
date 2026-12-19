@@ -95,6 +95,7 @@ namespace oc4::host
 		constexpr int kDiplomacyScreen = 9000;
 		constexpr int kTurnLogScreen = 31001; // python/oc4turnlog.py's
 		constexpr int kOptionsScreen = 31002; // python/oc4options.py's
+		constexpr int kSaveScreen = 31003;    // python/oc4menu.py's in-game Save Game dialog
 
 		std::string narrow(py::handle o)
 		{
@@ -298,6 +299,11 @@ namespace oc4::host
 		host.def("edge_scroll", [&utility] { return utility.edgeScroll(); });
 		host.def("set_keep_attacker", [&utility](bool on) { utility.setKeepAttacker(on); });
 		host.def("keep_attacker", [&utility] { return utility.keepAttacker(); });
+		host.def("save_game_to", [&utility](const std::string& utf8Path) -> std::string {
+			if (!utility.session.saveTo)
+				return "Save is unavailable in this session.";
+			return utility.session.saveTo(utf8Path);
+		});
 		host.def("ui_size_at", [](int percent) {
 			const float scale = render::uiScaleFor(percent, g_display.density, g_display.width, g_display.height);
 			return std::pair{ render::uiUnits(g_display.width, scale), render::uiUnits(g_display.height, scale) };
@@ -1024,6 +1030,7 @@ if _walls:
 				screens.attr("setResolution")(width, height);
 				py::module_::import("CvScreensInterface").attr("showMainInterface")();
 				py::module_::import("oc4options").attr("resized")();
+				py::module_::import("oc4menu").attr("relayoutSave")();
 				m_utility.gameInterface().makeInterfaceDirty();
 				m_nextMainUpdate = {};
 			}
@@ -1348,7 +1355,16 @@ if _walls:
 		{
 			py::module_ screens = py::module_::import("oc4screens");
 			if (const std::wstring typed = window.takeUiTyped(); !typed.empty())
-				screens.attr("typeIntoEdit")(typed);
+			{
+				const std::wstring ended = screens.attr("typeIntoEdit")(typed).cast<std::wstring>();
+				if (!ended.empty() && saveDialogUp())
+				{
+					if (ended[0] == L'\r')
+						submitSaveDialog();
+					else if (ended[0] == L'\x1b')
+						escape();
+				}
+			}
 			window.setUiTextFocus(screens.attr("editFocused")().cast<bool>());
 		}
 		catch (py::error_already_set& e)
@@ -1538,8 +1554,9 @@ if _walls:
 					 py::cast(it.screen), py::cast(function), py::cast(shift), py::cast(ctrl), py::cast(alt), py::cast(column), py::cast(0),
 					 py::cast(it.widget), py::cast(it.data1), py::cast(it.data2), py::cast(it.option) })
 				args.append(o);
-			// (the host's own screens: the menu's, the turn log's)
-			const char* handler = it.name.starts_with("OC4WB") ? "oc4wb" : it.screen == kOptionsScreen ? "oc4options" : m_menu ? "oc4menu" :
+			// (the host's own screens: the menu's, the turn log's, the in-game Save Game dialog)
+			const char* handler = it.name.starts_with("OC4WB") ? "oc4wb" : it.screen == kOptionsScreen ? "oc4options" :
+				(m_menu || it.screen == kSaveScreen) ? "oc4menu" :
 				it.screen == kTurnLogScreen ? "oc4turnlog" : "CvScreensInterface";
 			py::module_::import(handler).attr("handleInput")(py::tuple(args));
 		}
@@ -1602,6 +1619,52 @@ if _walls:
 		return false;
 	}
 
+	bool Screens::openSaveDialog(const std::string& folderUtf8, const std::string& defaultNameUtf8)
+	{
+		if (!m_active)
+			return false;
+		try
+		{
+			py::module_::import("oc4menu").attr("openSaveDialog")(folderUtf8, defaultNameUtf8);
+			return true;
+		}
+		catch (py::error_already_set& e)
+		{
+			printPythonError(e);
+		}
+		return false;
+	}
+
+	bool Screens::saveDialogUp() const
+	{
+		if (!m_active)
+			return false;
+		try
+		{
+			return py::module_::import("oc4menu").attr("isSaveOpen")().cast<bool>();
+		}
+		catch (py::error_already_set& e)
+		{
+			printPythonError(e);
+		}
+		return false;
+	}
+
+	bool Screens::submitSaveDialog()
+	{
+		if (!m_active)
+			return false;
+		try
+		{
+			return py::module_::import("oc4menu").attr("submitSave")().cast<bool>();
+		}
+		catch (py::error_already_set& e)
+		{
+			printPythonError(e);
+		}
+		return false;
+	}
+
 	bool Screens::escape()
 	{
 		if (!m_active)
@@ -1610,6 +1673,8 @@ if _walls:
 		{
 			py::module_ screens = py::module_::import("oc4screens");
 			if (screens.attr("closeDropdown")().cast<bool>())
+				return true;
+			if (py::module_::import("oc4menu").attr("escapeSave")().cast<bool>())
 				return true;
 			if (m_menu)
 				return py::module_::import("oc4menu").attr("escape")().cast<bool>();

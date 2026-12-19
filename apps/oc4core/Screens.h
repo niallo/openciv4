@@ -94,6 +94,10 @@ namespace oc4::host
 		// Esc: closes the screen on top that closes so (not the main interface); true if one did.
 		bool escape();
 		bool diploKey(unsigned key); // a key while a talk is up: the talk's (Enter, 1 to 9, Esc)
+		// Retail-style in-game Save Game modal dialog (python/oc4menu.py, screen 31003).
+		bool openSaveDialog(const std::string& folderUtf8, const std::string& defaultNameUtf8);
+		bool saveDialogUp() const;
+		bool submitSaveDialog();
 		// A left click on the widget so named (its part `part`, or the first), as from the
 		// window (a scripted game); false if no such widget is shown.
 		bool click(const std::string& name, int part = -1, bool shift = false, bool ctrl = false, bool alt = false);

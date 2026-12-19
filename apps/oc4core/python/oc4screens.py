@@ -1951,22 +1951,25 @@ def editFocused():
 
 def typeIntoEdit(text):
 	"""Typed while an edit box has the keys: characters go in, Backspace takes the last out,
-	Enter or Esc ends the typing."""
+	Enter or Esc ends the typing and returns that terminating key ('\\r' or '\\x1b', else '')."""
 	w = _focusedEdit()
 	if w is None:
 		_editFocus[0] = None
-		return
+		return u''
 	value = w.text
+	ended = u''
 	for c in _text(text):
 		if c == u'\b':
 			value = value[:-1]
 		elif c in (u'\r', u'\x1b'):
 			_editFocus[0] = None
+			ended = c
 			break # (the rest of the keys are not the edit box's)
 		elif c >= u' ' and (w.allowed is None or c in w.allowed) and (not w.maxChars or len(value) < w.maxChars):
 			value += c
 	_set(w, 'text', value)
 	_changed()
+	return ended
 
 
 def closeDropdown():

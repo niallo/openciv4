@@ -12,6 +12,7 @@ import CvPythonExtensions as _cpe
 import oc4screens
 
 MENU = 31000 # its python file id (none of the game's screens has it)
+SAVE_SCREEN = 31003 # retail-style in-game Save Game modal dialog (Screens.cpp kSaveScreen)
 
 _state = {
 	'page': 'main',
@@ -965,6 +966,8 @@ def _launch():
 
 def handleInput(args):
 	"""A click (the host's arguments of CvScreensInterface.handleInput)."""
+	if len(args) > 4 and args[4] == SAVE_SCREEN:
+		return _handleSaveInput(args)
 	notify, data, function = args[0], args[1], args[5]
 	if _state['page'] == 'custom' and function.startswith('CG'):
 		# (a pull down chosen, NOTIFY_LISTBOX_ITEM_SELECTED; a check box or its text clicked)
@@ -1026,4 +1029,402 @@ def handleInput(args):
 	else:
 		return 0
 	_draw()
+	return 1
+
+
+# ---------------------------------------------------------------- in-game Save Game dialog
+#
+# Retail BTS 3.19 CvFileDialog (0x004accb0 / 0x00619290): modal Save Game window with
+# folder browsing, existing .CivBeyondSwordSave list (Filename / Size / Modified),
+# editable Filename box pre-filled with "<Leader> <Date>", New Folder, and
+# TXT_KEY_OVERWRITE_FILE confirmation when saving over an existing file.
+
+_SAVE_EXT = u'.CivBeyondSwordSave'
+
+_saveState = {
+	'open': False,
+	'root': u'',
+	'folder': u'',
+	'name': u'',
+	'entries': [],       # (kind: 'up'|'dir'|'file', label, fullPath, sizeBytes, mtime)
+	'error': u'',
+	'overwrite': None,   # (fullPath, displayName) when confirming overwrite
+	'newFolder': False,
+	'newFolderName': u'',
+}
+
+
+def _saveScreen():
+	return oc4screens.CyGInterfaceScreen('OpenCiv4SaveGame', SAVE_SCREEN)
+
+
+def _formatSize(n):
+	if n < 1024:
+		return u'%d B' % n
+	if n < 1024 * 1024:
+		return u'%d KB' % ((n + 1023) / 1024)
+	return u'%.1f MB' % (n / (1024.0 * 1024.0))
+
+
+def _scanSaveFolder(folder, root):
+	entries = []
+	normFolder = os.path.normpath(folder)
+	normParent = os.path.normpath(os.path.dirname(normFolder))
+	# Allow navigating up as far as the parent of the default saves/single root (i.e. Saves/).
+	minRoot = os.path.normpath(os.path.dirname(os.path.normpath(root))) if root else normFolder
+	if normParent != normFolder and normFolder != minRoot:
+		entries.append(('up', u'..', normParent, 0, 0))
+	dirs = []
+	files = []
+	try:
+		names = os.listdir(normFolder)
+	except OSError:
+		names = []
+	for raw in names:
+		n = _u(raw)
+		if n.startswith(u'.'):
+			continue
+		p = os.path.join(normFolder, n)
+		try:
+			st = os.stat(p)
+		except OSError:
+			continue
+		if os.path.isdir(p):
+			dirs.append(('dir', u'[' + n + u']', p, 0, st.st_mtime))
+		elif n.lower().endswith(_SAVE_EXT.lower()):
+			stem = n[:-len(_SAVE_EXT)]
+			files.append(('file', stem, p, st.st_size, st.st_mtime))
+	dirs.sort(key=lambda e: e[1].lower())
+	files.sort(key=lambda e: -e[4])
+	entries.extend(dirs)
+	entries.extend(files)
+	return entries
+
+
+def _cleanSaveStem(raw):
+	s = _u(raw).strip()
+	if s.lower().endswith(_SAVE_EXT.lower()):
+		s = s[:-len(_SAVE_EXT)].strip()
+	if not s or s in (u'.', u'..'):
+		return None, u'Please enter a filename.'
+	for bad in u'\\/:*?"<>|':
+		if bad in s:
+			return None, u'Filename cannot contain \\ / : * ? " < > |'
+	return s, u''
+
+
+def _syncSaveEditText():
+	if not _saveState['open']:
+		return
+	screen = _saveScreen()
+	if _saveState['newFolder']:
+		val = screen.getEditBoxString('SaveFolderEdit')
+		if val is not None:
+			_saveState['newFolderName'] = _u(val)
+	elif not _saveState['overwrite']:
+		val = screen.getEditBoxString('SaveNameEdit')
+		if val is not None:
+			_saveState['name'] = _u(val)
+
+
+def openSaveDialog(folder, defaultName):
+	"""Opens the retail-style modal Save Game dialog pre-filled with defaultName."""
+	f = _u(folder)
+	try:
+		if not os.path.isdir(f):
+			os.makedirs(f)
+	except OSError:
+		pass
+	_saveState['open'] = True
+	_saveState['root'] = f
+	_saveState['folder'] = f
+	_saveState['name'] = _u(defaultName)
+	_saveState['error'] = u''
+	_saveState['overwrite'] = None
+	_saveState['newFolder'] = False
+	_saveState['newFolderName'] = u''
+	_saveState['entries'] = _scanSaveFolder(f, f)
+	_drawSave()
+	oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+
+
+def closeSaveDialog():
+	if not _saveState['open']:
+		return
+	_saveState['open'] = False
+	_saveState['overwrite'] = None
+	_saveState['newFolder'] = False
+	_saveState['error'] = u''
+	oc4screens.focusEdit(-1, '')
+	oc4screens.reset(SAVE_SCREEN)
+	oc4screens.hide(SAVE_SCREEN)
+
+
+def isSaveOpen():
+	return bool(_saveState['open'])
+
+
+def relayoutSave():
+	if not _saveState['open']:
+		return
+	_syncSaveEditText()
+	_drawSave()
+	if _saveState['newFolder']:
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveFolderEdit')
+	elif not _saveState['overwrite']:
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+
+
+def escapeSave():
+	"""Esc: cancels overwrite or new-folder sub-prompt first, else closes the Save Game dialog."""
+	if not _saveState['open']:
+		return False
+	if _saveState['overwrite']:
+		_saveState['overwrite'] = None
+		_saveState['error'] = u''
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+		return True
+	if _saveState['newFolder']:
+		_saveState['newFolder'] = False
+		_saveState['error'] = u''
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+		return True
+	closeSaveDialog()
+	return True
+
+
+def _doSaveFile(fullPath):
+	import oc4host
+	err = _u(oc4host.save_game_to(_u(fullPath).encode('utf-8')))
+	if err:
+		_saveState['overwrite'] = None
+		_saveState['error'] = err
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+		return False
+	closeSaveDialog()
+	return True
+
+
+def _attemptSave():
+	_syncSaveEditText()
+	stem, err = _cleanSaveStem(_saveState['name'])
+	if err:
+		_saveState['error'] = err
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+		return False
+	_saveState['name'] = stem
+	target = os.path.join(_saveState['folder'], stem + _SAVE_EXT)
+	if os.path.exists(target):
+		_saveState['overwrite'] = (target, stem + _SAVE_EXT)
+		_saveState['error'] = u''
+		oc4screens.focusEdit(-1, '')
+		_drawSave()
+		return True
+	return _doSaveFile(target)
+
+
+def _attemptNewFolder():
+	_syncSaveEditText()
+	name = _saveState['newFolderName'].strip()
+	if not name or name in (u'.', u'..') or any(c in name for c in u'\\/:*?"<>|'):
+		_saveState['error'] = u'Invalid folder name.'
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveFolderEdit')
+		return False
+	target = os.path.join(_saveState['folder'], name)
+	try:
+		if not os.path.isdir(target):
+			os.makedirs(target)
+	except OSError as e:
+		_saveState['error'] = _u(str(e))
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveFolderEdit')
+		return False
+	_saveState['newFolder'] = False
+	_saveState['newFolderName'] = u''
+	_saveState['error'] = u''
+	_saveState['folder'] = target
+	_saveState['entries'] = _scanSaveFolder(target, _saveState['root'])
+	_drawSave()
+	oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+	return True
+
+
+def submitSave():
+	"""Enter: confirms overwrite, creates new folder, or submits Save."""
+	if not _saveState['open']:
+		return False
+	if _saveState['overwrite']:
+		_doSaveFile(_saveState['overwrite'][0])
+		return True
+	if _saveState['newFolder']:
+		_attemptNewFolder()
+		return True
+	_attemptSave()
+	return True
+
+
+def _drawSave():
+	screen = _saveScreen()
+	oc4screens.reset(SAVE_SCREEN)
+	W, H = screen.getXResolution(), screen.getYResolution()
+	screen.setDimensions(0, 0, W, H)
+	screen.showScreen(_cpe.PopupStates.POPUPSTATE_IMMEDIATE, False)
+	screen.setCloseOnEscape(False)
+	# Modal click-catcher behind the centered dialog so clicks outside do not reach the map.
+	screen.addPanel('SaveBackdrop', u'', u'', True, False, 0, 0, W, H, _cpe.PanelStyles.PANEL_STYLE_EMPTY)
+	w = min(740, max(540, W - 60))
+	h = min(560, max(420, H - 80))
+	x, y = (W - w) / 2, (H - h) / 2
+	screen.addPanel('SavePanel', u'', u'', True, False, x, y, w, h, _cpe.PanelStyles.PANEL_STYLE_MAIN)
+	title = _t('TXT_KEY_MAIN_MENU_SAVE_GAME_TITLE', u'Save Game')
+	screen.setLabel('SaveTitle', 'Background', u'<font=3b>' + title + u'</font>', 1 << 2, x + w / 2, y + 16, 0,
+		_cpe.FontTypes.TITLE_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+
+	# Folder bar + New Folder button
+	folderLbl = _t('TXT_KEY_MAIN_MENU_LOADSAVE_GAME_FOLDER', u'Folder') + u':'
+	screen.setLabel('SaveFolderLbl', 'Background', u'<font=2>' + folderLbl + u'</font>', 1 << 0, x + 24, y + 54, 0,
+		_cpe.FontTypes.GAME_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+	dispFolder = _saveState['folder']
+	home = os.path.expanduser('~')
+	if home and dispFolder.startswith(_u(home)):
+		dispFolder = u'~' + dispFolder[len(_u(home)):]
+	if len(dispFolder) > 54:
+		dispFolder = u'...' + dispFolder[-51:]
+	screen.setLabel('SaveFolderPath', 'Background', u'<font=2>' + dispFolder + u'</font>', 1 << 0, x + 90, y + 54, 0,
+		_cpe.FontTypes.GAME_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+	newFolderLbl = _t('TXT_KEY_MAIN_MENU_LOADSAVE_NEW_FOLDER', u'New Folder')
+	_button(screen, 'SaveNewFolder', newFolderLbl, x + w - 168, y + 46, 144, 30)
+
+	# Existing saves table (Filename, Size, Modified)
+	tableY = y + 86
+	tableH = h - 226
+	tableW = w - 48
+	sizeW = 90
+	modW = 160
+	nameW = max(200, tableW - sizeW - modW)
+	screen.addTableControlGFC('SaveList', 3, x + 24, tableY, tableW, tableH, True, True, 24, 24,
+		_cpe.TableStyles.TABLE_STYLE_STANDARD)
+	screen.setTableColumnHeader('SaveList', 0, _t('TXT_KEY_MAIN_MENU_LOADSAVE_FILE_NAME', u'Filename'), nameW)
+	screen.setTableColumnHeader('SaveList', 1, _t('TXT_KEY_MAIN_MENU_LOADSAVE_SIZE', u'Size'), sizeW)
+	screen.setTableColumnHeader('SaveList', 2, _t('TXT_KEY_MAIN_MENU_LOADSAVE_MODIFIED', u'Modified'), modW)
+	for kind, label, path, sz, mtime in _saveState['entries']:
+		row = screen.appendTableRow('SaveList')
+		screen.setTableText('SaveList', 0, row, label, '', _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1, 1 << 0)
+		sizeText = u'<DIR>' if kind in ('up', 'dir') else _formatSize(sz)
+		modText = u'' if not mtime else time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))
+		screen.setTableText('SaveList', 1, row, sizeText, '', _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1, 1 << 1)
+		screen.setTableText('SaveList', 2, row, modText, '', _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1, 1 << 0)
+
+	# Filename edit box + File Type label
+	editY = tableY + tableH + 14
+	nameLbl = _t('TXT_KEY_MAIN_MENU_LOADSAVE_FILE_NAME', u'Filename') + u':'
+	screen.setLabel('SaveNameLbl', 'Background', u'<font=2>' + nameLbl + u'</font>', 1 << 0, x + 24, editY + 6, 0,
+		_cpe.FontTypes.GAME_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+	screen.addEditBoxGFC('SaveNameEdit', x + 112, editY, w - 136, 30, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1,
+		_cpe.FontTypes.GAME_FONT)
+	screen.setEditBoxString('SaveNameEdit', _saveState['name'])
+	screen.setEditBoxMaxCharCount('SaveNameEdit', 120, 120)
+
+	typeLbl = _t('TXT_KEY_MAIN_MENU_LOADSAVE_FILETYPE', u'File Type') + u':  Beyond the Sword Saved Game (*' + _SAVE_EXT + u')'
+	screen.setLabel('SaveTypeLbl', 'Background', u'<font=2>' + typeLbl + u'</font>', 1 << 0, x + 24, editY + 38, 0,
+		_cpe.FontTypes.GAME_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+
+	if _saveState['error']:
+		screen.setLabel('SaveError', 'Background', u'<color=255,96,96>' + _saveState['error'] + u'</color>', 1 << 2,
+			x + w / 2, y + h - 76, 0, _cpe.FontTypes.GAME_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+
+	cancelLbl = _t('TXT_KEY_MAIN_MENU_LOADSAVE_CANCEL', u'Cancel')
+	saveLbl = _t('TXT_KEY_MAIN_MENU_SAVE_GAME', u'Save')
+	_button(screen, 'SaveCancel', cancelLbl, x + 24, y + h - 54, 160, 36)
+	_button(screen, 'SaveConfirm', saveLbl, x + w - 184, y + h - 54, 160, 36)
+
+	# Inline New Folder modal overlay
+	if _saveState['newFolder']:
+		mw, mh = 420, 170
+		mx, my = (W - mw) / 2, (H - mh) / 2
+		screen.addPanel('SaveSubMask', u'', u'', True, False, x, y, w, h, _cpe.PanelStyles.PANEL_STYLE_EMPTY)
+		screen.addPanel('SaveFolderPanel', u'', u'', True, False, mx, my, mw, mh, _cpe.PanelStyles.PANEL_STYLE_MAIN)
+		screen.setLabel('SaveFolderTitle', 'Background', u'<font=3b>' + newFolderLbl + u'</font>', 1 << 2,
+			mx + mw / 2, my + 16, 0, _cpe.FontTypes.TITLE_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+		screen.addEditBoxGFC('SaveFolderEdit', mx + 24, my + 58, mw - 48, 30, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1,
+			_cpe.FontTypes.GAME_FONT)
+		screen.setEditBoxString('SaveFolderEdit', _saveState['newFolderName'])
+		screen.setEditBoxMaxCharCount('SaveFolderEdit', 64, 64)
+		createLbl = _t('TXT_KEY_MAIN_MENU_LOADSAVE_CREATE', u'Create')
+		_button(screen, 'SaveFolderCancel', cancelLbl, mx + 24, my + mh - 50, 140, 34)
+		_button(screen, 'SaveFolderCreate', createLbl, mx + mw - 164, my + mh - 50, 140, 34)
+
+	# Inline retail Overwrite confirmation overlay (TXT_KEY_OVERWRITE_FILE)
+	if _saveState['overwrite']:
+		dispName = _saveState['overwrite'][1]
+		msg = _cpe.CyTranslator().getText('TXT_KEY_OVERWRITE_FILE', (dispName,))
+		if not msg or msg == 'TXT_KEY_OVERWRITE_FILE':
+			msg = u'The file %s already exists.\nPress OK to proceed, overwriting the file.' % dispName
+		mw, mh = 480, 184
+		mx, my = (W - mw) / 2, (H - mh) / 2
+		screen.addPanel('SaveSubMask', u'', u'', True, False, x, y, w, h, _cpe.PanelStyles.PANEL_STYLE_EMPTY)
+		screen.addPanel('SaveOverwritePanel', u'', u'', True, False, mx, my, mw, mh, _cpe.PanelStyles.PANEL_STYLE_MAIN)
+		screen.setLabel('SaveOverwriteTitle', 'Background', u'<font=3b>' + title + u'</font>', 1 << 2,
+			mx + mw / 2, my + 16, 0, _cpe.FontTypes.TITLE_FONT, _cpe.WidgetTypes.WIDGET_GENERAL, -1, -1)
+		screen.addMultilineText('SaveOverwriteText', u'<font=2>' + msg + u'</font>', mx + 24, my + 52, mw - 48, 66,
+			_cpe.WidgetTypes.WIDGET_GENERAL, -1, -1, 1 << 2)
+		okLbl = _t('TXT_KEY_MAIN_MENU_OK', u'OK')
+		_button(screen, 'SaveOverwriteCancel', cancelLbl, mx + 36, my + mh - 52, 150, 36)
+		_button(screen, 'SaveOverwriteOk', okLbl, mx + mw - 186, my + mh - 52, 150, 36)
+
+
+def _handleSaveInput(args):
+	notify, data, function = args[0], args[1], args[5]
+	if notify == 11 and function == 'SaveList':
+		idx = int(data)
+		if 0 <= idx < len(_saveState['entries']):
+			kind, label, path, _, _ = _saveState['entries'][idx]
+			if kind in ('up', 'dir'):
+				_syncSaveEditText()
+				_saveState['folder'] = path
+				_saveState['error'] = u''
+				_saveState['overwrite'] = None
+				_saveState['entries'] = _scanSaveFolder(path, _saveState['root'])
+				_drawSave()
+				oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+			else:
+				_saveState['name'] = label
+				_saveState['error'] = u''
+				_saveScreen().setEditBoxString('SaveNameEdit', label)
+				oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+		return 1
+	if notify != 0:
+		return 0
+	if function == 'SaveCancel':
+		closeSaveDialog()
+	elif function == 'SaveConfirm':
+		_attemptSave()
+	elif function == 'SaveOverwriteOk':
+		if _saveState['overwrite']:
+			_doSaveFile(_saveState['overwrite'][0])
+	elif function == 'SaveOverwriteCancel':
+		_saveState['overwrite'] = None
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+	elif function == 'SaveNewFolder':
+		_syncSaveEditText()
+		_saveState['newFolder'] = True
+		_saveState['newFolderName'] = u''
+		_saveState['error'] = u''
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveFolderEdit')
+	elif function == 'SaveFolderCreate':
+		_attemptNewFolder()
+	elif function == 'SaveFolderCancel':
+		_saveState['newFolder'] = False
+		_saveState['error'] = u''
+		_drawSave()
+		oc4screens.focusEdit(SAVE_SCREEN, 'SaveNameEdit')
+	else:
+		return 0
 	return 1

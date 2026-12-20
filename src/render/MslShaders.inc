@@ -182,7 +182,7 @@ vertex VSMain_out VSMain(VSMain_in in [[stage_in]], constant Frame& _46 [[buffer
 
 using namespace metal;
 
-template<typename T, uint Num>
+template<typename T, size_t Num>
 struct spvUnsafeArray
 {
     T elements[Num ? Num : 1];
@@ -907,7 +907,7 @@ vertex VSBloom_out VSBloom(uint gl_VertexIndex [[vertex_id]])
 
 using namespace metal;
 
-template<typename T, uint Num>
+template<typename T, size_t Num>
 struct spvUnsafeArray
 {
     T elements[Num ? Num : 1];
@@ -1119,7 +1119,7 @@ vertex VSTerrain_out VSTerrain(VSTerrain_in in [[stage_in]], constant Frame& _24
 
 using namespace metal;
 
-template<typename T, uint Num>
+template<typename T, size_t Num>
 struct spvUnsafeArray
 {
     T elements[Num ? Num : 1];
@@ -1340,8 +1340,7 @@ fragment PSTerrain_out PSTerrain(PSTerrain_in in [[stage_in]], constant Frame& _
             float4 _2045 = atlas.sample(atlasSampler, _2042.xy, uint(rint(_2042.z)), gradient2d(_1212, _1213));
             float4 _1208 = _2045;
             float3 _1465 = float3(_1434, float(_1448 >> uint(5)));
-            float4 _1466 = details.sample(detailSampler, _1465.xy, uint(rint(_1465.z)));
-            float3 _1467 = _1466.xyz;
+            float3 _1467 = details.sample(detailSampler, _1465.xy, uint(rint(_1465.z))).xyz;
             float _1481 = ((_90.showFog != 0u) && (_2583 > 0)) ? mix(1.0, _1208.w, _1194.x) : _1208.w;
             _1493 = select(mix(_2588, _2045.xyz, float3(_1481)), _2045.xyz, bool3(_2583 == 0));
             _1503 = select(mix(_2592, _1467, float3(_1481)), _1467, bool3(_2583 == 0));
@@ -1924,7 +1923,7 @@ vertex VSBorder_out VSBorder(VSBorder_in in [[stage_in]], constant Frame& _24 [[
 
 using namespace metal;
 
-template<typename T, uint Num>
+template<typename T, size_t Num>
 struct spvUnsafeArray
 {
     T elements[Num ? Num : 1];
@@ -2307,7 +2306,7 @@ vertex VSWater_out VSWater(VSWater_in in [[stage_in]], constant Frame& _25 [[buf
 
 using namespace metal;
 
-template<typename T, uint Num>
+template<typename T, size_t Num>
 struct spvUnsafeArray
 {
     T elements[Num ? Num : 1];

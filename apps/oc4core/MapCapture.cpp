@@ -1326,10 +1326,12 @@ namespace oc4::host
 			// tech that reveals it (iron without Iron Working is not there, in anyone's land), though
 			// an improvement on it shows (a mine on flat land). The WorldBuilder (and the debug
 			// mode) shows the plot as it is: every resource, improvement, road and border.
+			bool improvementWorked = false;
 			{
 				ImprovementTypes shown = NO_IMPROVEMENT;
 				bool worked = false;
 				plot->getVisibleImprovementState(shown, worked);
+				improvementWorked = worked;
 				if (everything)
 				{
 					// (on a worked plot without one, the worked look, as the original's)
@@ -1355,7 +1357,11 @@ namespace oc4::host
 			v.riverEast = plot->isWOfRiver();
 			v.revealed = active == NO_TEAM || plot->isRevealed(active, false);
 			v.visible = active == NO_TEAM || plot->isVisible(active, false);
-			v.worked = plot->isVisibleWorked();
+			// CvPlot::isVisibleWorked() is not DllExport in the Windows gamecore DLL; derive it from
+			// the exported getVisibleImprovementState() worked flag plus the team/debug check.
+			const PlayerTypes plotOwner = plot->getOwner();
+			const TeamTypes plotTeam = plotOwner != NO_PLAYER ? player(plotOwner).getTeam() : NO_TEAM;
+			v.worked = improvementWorked && ((active != NO_TEAM && plotTeam == active) || game.isDebugMode());
 			if (v.revealed)
 				shownYields(*plot, i, everything, active, v.yields);
 

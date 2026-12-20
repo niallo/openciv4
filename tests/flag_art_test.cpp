@@ -83,7 +83,10 @@ namespace
 			const auto rightPx = pixelAt(fb, w, 48, 32);
 			check(leftPx[0] < 5 && leftPx[1] > 250 && leftPx[2] < 5, "first overlay batch renders green");
 			check(rightPx[0] < 5 && rightPx[1] < 5 && rightPx[2] > 250, "second overlay batch renders red staged texture");
-			check(stats.renderPasses == 1, "single render pass for frame with mid-frame uploads and multiple overlay draws");
+			if (!isD3D12)
+				check(stats.renderPasses == 1, "single render pass for frame with mid-frame uploads and multiple overlay draws");
+			else
+				check(samplerSplit && stats.renderPasses == 2, "D3D12 splits render pass once when sampler heap limit is exceeded");
 			check(stats.copyPasses == 1, "single batched pre-render copy pass");
 			check(stats.inlineUploads == 0, "zero inline mid-pass uploads");
 			check(stats.stagedUploads >= 4, "staged uploads recorded");

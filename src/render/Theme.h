@@ -56,12 +56,15 @@ namespace oc4::render
 			};
 			Bitmap image;          // cut into nine by the margin
 			Bitmap center;         // drawn at its size in the middle (a checkbox's mark)
+			Bitmap untintedImage;  // unmodulated copy when FactorColor uses GFC_Control_Panel_Color_Inner
+			Bitmap untintedCenter;
 			float margin[4]{};     // left, top, right, bottom: the image's corners and sides
 			float indent[4]{};     // the layer's place inside the control: left, top, right, bottom
 			Middle middle = Middle::Stretch;
 			bool sides = true;     // the edges are drawn
 			bool section[4]{ true, true, true, true }; // its left, top, right, bottom columns / rows drawn
 			bool noHitTest = false; // GFC_BITMAPSKIN_NOHITTEST: decorative layer, passes clicks through
+			bool usesPanelColor = false; // FactorColor = GFC_Control_Panel_Color_Inner (overridden by setPanelColor)
 			Color fill{};          // Middle::Fill
 			float fillAlpha = 0;
 		};
@@ -143,10 +146,11 @@ namespace oc4::render
 		// True if the skin has at least one hit-testable layer (not marked GFC_BITMAPSKIN_NOHITTEST).
 		static bool hitTestable(const Skin& skin);
 
-		// Draws a skin over the rectangle (each layer at its indent).
-		static void draw(Overlay& overlay, const Skin& skin, float x0, float y0, float x1, float y1, float alpha = 1);
+		// Draws a skin over the rectangle (each layer at its indent). When panelColor is set,
+		// layers whose FactorColor references GFC_Control_Panel_Color_Inner are tinted by it.
+		static void draw(Overlay& overlay, const Skin& skin, float x0, float y0, float x1, float y1, float alpha = 1, const Color* panelColor = nullptr);
 		// A bitmap stretched over the rectangle.
-		static void draw(Overlay& overlay, const Bitmap& bitmap, float x0, float y0, float x1, float y1, float alpha = 1);
+		static void draw(Overlay& overlay, const Bitmap& bitmap, float x0, float y0, float x1, float y1, float alpha = 1, Color tint = { 1, 1, 1 });
 
 		struct Impl;
 

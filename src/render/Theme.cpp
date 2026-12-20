@@ -819,6 +819,7 @@ namespace oc4::render
 			Color tint{ 1, 1, 1 };
 			float tintAlpha = 1;
 			bool tinted = false;
+			bool usesPanelColor = false;
 			if (const Value* f = has("FactorColor"))
 				if (const Value* combine = resolve(s, has("FactorCombine"));
 					combine && combine->kind == Value::Kind::Call && !combine->args.empty())
@@ -831,6 +832,8 @@ namespace oc4::render
 					const bool modAlpha = alphaOp == "Modulate";
 					if (modRgb || modAlpha)
 					{
+						if (modRgb && f->kind == Value::Kind::Name && f->text == "GFC_Control_Panel_Color_Inner")
+							usesPanelColor = true;
 						Color c{ 1, 1, 1 };
 						float a = 1;
 						if (colour(s, f, c, a))
@@ -843,15 +846,29 @@ namespace oc4::render
 						}
 					}
 				}
+			l.usesPanelColor = usesPanelColor;
 			if (const Value* v = has("Image"))
+			{
 				l.image = bitmap(s, v, tinted ? &tint : nullptr, tintAlpha, hasColorKey ? &ck : nullptr);
+				if (usesPanelColor)
+					l.untintedImage = bitmap(s, v, nullptr, tintAlpha, hasColorKey ? &ck : nullptr);
+			}
 			if (const Value* v = has("Center"))
+			{
 				l.center = bitmap(s, v, tinted ? &tint : nullptr, tintAlpha, hasColorKey ? &ck : nullptr);
+				if (usesPanelColor)
+					l.untintedCenter = bitmap(s, v, nullptr, tintAlpha, hasColorKey ? &ck : nullptr);
+			}
 			if (const Value* combine = resolve(s, has("DestCombine"));
 				combine && combine->kind == Value::Kind::Call && !combine->args.empty() && combine->args[0].text == "Add")
 			{
 				l.image = additive(l.image);
 				l.center = additive(l.center);
+				if (usesPanelColor)
+				{
+					l.untintedImage = additive(l.untintedImage);
+					l.untintedCenter = additive(l.untintedCenter);
+				}
 			}
 			if (const Value* v = has("Margin"))
 				margins(s, v, l.margin);
@@ -1147,29 +1164,31 @@ namespace oc4::render
 		return false;
 	}
 
-	void Theme::draw(Overlay& o, const Bitmap& b, float x0, float y0, float x1, float y1, float alpha)
+	void Theme::draw(Overlay& o, const Bitmap& b, float x0, float y0, float x1, float y1, float alpha, Color tint)
 	{
 		if (b)
-			o.imagePart(b.picture->key, b.picture->bgra, b.picture->width, b.picture->height, 1, x0, y0, x1, y1, b.x0, b.y0, b.x1, b.y1, alpha);
+			o.imagePart(b.picture->key, b.picture->bgra, b.picture->width, b.picture->height, 1, x0, y0, x1, y1, b.x0, b.y0, b.x1, b.y1, alpha, tint);
 	}
 
-	void Theme::draw(Overlay& o, const Skin& skin, float rx0, float ry0, float rx1, float ry1, float alpha)
+	void Theme::draw(Overlay& o, const Skin& skin, float rx0, float ry0, float rx1, float ry1, float alpha, const Color* panelColor)
 	{
 		for (const Layer& l : skin)
 		{
 			const float x0 = rx0 + l.indent[0], y0 = ry0 + l.indent[1], x1 = rx1 - l.indent[2], y1 = ry1 - l.indent[3];
 			if (x1 <= x0 || y1 <= y0)
 				continue;
+			const bool dynamicTint = panelColor && l.usesPanelColor;
+			const Color layerTint = dynamicTint ? *panelColor : Color{ 1, 1, 1 };
 			if (l.middle == Layer::Middle::Fill && l.fillAlpha > 0)
 				o.rect(x0, y0, x1, y1, l.fill, l.fillAlpha * alpha);
-			if (const Bitmap& b = l.image)
+			if (const Bitmap& b = dynamicTint && l.untintedImage ? l.untintedImage : l.image)
 			{
 				if (l.middle == Layer::Middle::Fixed && l.margin[0] + l.margin[1] + l.margin[2] + l.margin[3] == 0)
 				{
 					// At its size, in the middle.
 					const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
 					draw(o, b, std::round(cx - b.width() / 2), std::round(cy - b.height() / 2), std::round(cx - b.width() / 2) + b.width(),
-						std::round(cy - b.height() / 2) + b.height(), alpha);
+						std::round(cy - b.height() / 2) + b.height(), alpha, layerTint);
 				}
 				else
 				{
@@ -1198,22 +1217,22 @@ namespace oc4::render
 								{
 									for (const TilePiece& tile : tileRects(dx[i], dy[j], dx[i + 1], dy[j + 1], sx[i], sy[j], sx[i + 1], sy[j + 1]))
 										o.imagePart(b.picture->key, b.picture->bgra, b.picture->width, b.picture->height, 1,
-											tile.dx0, tile.dy0, tile.dx1, tile.dy1, tile.sx0, tile.sy0, tile.sx1, tile.sy1, alpha);
+											tile.dx0, tile.dy0, tile.dx1, tile.dy1, tile.sx0, tile.sy0, tile.sx1, tile.sy1, alpha, layerTint);
 								}
 								else
 								{
 									o.imagePart(b.picture->key, b.picture->bgra, b.picture->width, b.picture->height, 1, dx[i], dy[j], dx[i + 1], dy[j + 1], sx[i],
-										sy[j], sx[i + 1], sy[j + 1], alpha);
+										sy[j], sx[i + 1], sy[j + 1], alpha, layerTint);
 								}
 							}
 						}
 				}
 			}
-			if (const Bitmap& c = l.center)
+			if (const Bitmap& c = dynamicTint && l.untintedCenter ? l.untintedCenter : l.center)
 			{
 				const float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
 				draw(o, c, std::round(cx - c.width() / 2), std::round(cy - c.height() / 2), std::round(cx - c.width() / 2) + c.width(),
-					std::round(cy - c.height() / 2) + c.height(), alpha);
+					std::round(cy - c.height() / 2) + c.height(), alpha, layerTint);
 			}
 		}
 	}

@@ -1233,8 +1233,12 @@ namespace oc4::host
 			m_queued.push_front({ info, active });
 			next = m_queued.begin();
 		}
-		// (one wonder's movie after the other, each once the last is closed)
-		if (next->info && next->info->getButtonPopupType() == BUTTONPOPUP_PYTHON_SCREEN && screenUp && screenUp())
+		// (one wonder's movie after the other, each once the last is closed; and a tech popup
+		// re-queued by "Let's see the big picture..." waits until the Tech Tree closes, so it
+		// cancels automatically if the player picked a tech there and reappears if they didn't)
+		if (next->info && screenUp && screenUp() &&
+			(next->info->getButtonPopupType() == BUTTONPOPUP_PYTHON_SCREEN ||
+			 next->info->getButtonPopupType() == BUTTONPOPUP_CHOOSETECH))
 			return;
 		if (next->ready)
 		{

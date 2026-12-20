@@ -492,7 +492,7 @@ namespace oc4::render
 	}
 
 	void Overlay::imagePart(uint64_t key, const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h, uint64_t version, float x0, float y0, float x1,
-		float y1, float sx0, float sy0, float sx1, float sy1, float alpha)
+		float y1, float sx0, float sy0, float sx1, float sy1, float alpha, Color tint)
 	{
 		if (!m_drawing || w == 0 || h == 0 || bgra.size() < size_t(w) * h * 4 || x1 <= x0 || y1 <= y0 || sx1 <= sx0 || sy1 <= sy0)
 			return;
@@ -520,7 +520,7 @@ namespace oc4::render
 		b.batch = m_batch;
 		use(b.image.get());
 		const float u0 = sx0 / float(w), v0 = sy0 / float(h), u1 = sx1 / float(w), v1 = sy1 / float(h);
-		const uint32_t c = m_imageColour ? *m_imageColour : pack(alpha, alpha, alpha, alpha);
+		const uint32_t c = m_imageColour ? *m_imageColour : premultiplied(tint, alpha);
 		vertex(x0, y0, c, u0, v0), vertex(x1, y0, c, u1, v0), vertex(x1, y1, c, u1, v1);
 		vertex(x0, y0, c, u0, v0), vertex(x1, y1, c, u1, v1), vertex(x0, y1, c, u0, v1);
 	}

@@ -74,7 +74,7 @@ namespace oc4::render
 		void bitmap(const GpuImage* image, float x0, float y0, float x1, float y1, float alpha = 1);
 		// Part of the picture (sx0..sy1 in its pixels) over the rectangle.
 		void imagePart(uint64_t key, const std::vector<uint8_t>& bgra, uint32_t width, uint32_t height, uint64_t version, float x0, float y0, float x1,
-			float y1, float sx0, float sy0, float sx1, float sy1, float alpha = 1);
+			float y1, float sx0, float sy0, float sx1, float sy1, float alpha = 1, Color tint = { 1, 1, 1 });
 		// y is the top of the text; returns its width.
 		float text(std::wstring_view text, float x, float y, float size, Color color, float alpha = 1, bool bold = false, Align align = Align::Left,
 			bool shadow = true);

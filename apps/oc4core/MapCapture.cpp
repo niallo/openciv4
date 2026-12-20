@@ -1650,16 +1650,9 @@ namespace oc4::host
 		v.okButton = popup.okButton;
 		v.centered = popup.style == "Window_NoTitleBar_Style";
 		itemOf.clear();
-		const ButtonPopupTypes type = popup.info ? popup.info->getButtonPopupType() : BUTTONPOPUP_TEXT;
 		for (size_t i = 0; i < popup.items.size(); ++i)
 		{
 			const Item& it = popup.items[i];
-			// In the research popup the buttons that are not a choice open the technology tree:
-			// not yet. (The production popup's examining the city opens its screen.)
-			const WidgetTypes w = it.widget.m_eWidgetType;
-			const bool choice = type != BUTTONPOPUP_CHOOSETECH || w == WIDGET_RESEARCH;
-			if (it.kind == Item::Kind::Button && !choice)
-				continue;
 			View::Item& out = v.items.emplace_back();
 			out.kind = static_cast<View::Item::Kind>(it.kind);
 			out.text = it.kind == Item::Kind::Edit ? gameText(it.text.c_str()) : gameMarkup(it.text.c_str()); // (the screens' markup but in an edit box)

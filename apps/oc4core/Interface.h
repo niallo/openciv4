@@ -350,6 +350,10 @@ namespace oc4::host
 			None, Toggle, Show, Refresh
 		};
 		std::atomic<TurnLog> turnLogRequest = TurnLog::None;
+		// CvNetResearch / CvNetPushOrder / CvNetPopOrder ask the active Python screens to refresh
+		// immediately (e.g. CvTechChooser.updateTechRecords when queuing a tech path).
+		std::atomic<bool> pythonScreensDirty = false;
+		void updatePythonScreens() override { pythonScreensDirty.store(true, std::memory_order_release); }
 		void addQuestMessage(PlayerTypes ePlayer, CvWString szString, int iQuestId) override;
 		void showMessage(CvTalkingHeadMessage& msg) override;
 		void clearEventMessages() override;

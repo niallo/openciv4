@@ -1060,9 +1060,14 @@ if _walls:
 			// plays its turns so, the military advisor's flashing plots end so).
 			const float dt = m_lastUpdate.time_since_epoch().count() ? std::min(std::chrono::duration<float>(now - m_lastUpdate).count(), 0.25f) : 0.0f;
 			m_lastUpdate = now;
+			const bool forceUpdate = ui.pythonScreensDirty.exchange(false, std::memory_order_acq_rel);
 			for (py::handle id : screens.attr("shownScreens")().cast<py::list>())
 				if (const int screen = id.cast<int>(); screen != kDiplomacyScreen)
+				{
+					if (forceUpdate)
+						entry.attr("forceScreenUpdate")(py::make_tuple(screen));
 					entry.attr("update")(py::make_tuple(screen, dt));
+				}
 			if (ui.anyDirty())
 				entry.attr("forceScreenRedraw")(py::make_tuple(m_mainId));
 			// Diplomacy: the next talk waiting, when nothing is up (the game's script says what the

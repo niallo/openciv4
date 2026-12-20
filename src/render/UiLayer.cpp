@@ -799,8 +799,9 @@ namespace oc4::render
 				}
 				else if (const Theme::Panel* p = themedPanel(it))
 				{
-					Theme::draw(o, p->inner, x0, y0, x1, y1, it.alpha);
-					Theme::draw(o, p->border, x0, y0, x1, y1, it.alpha);
+					const Color* panelTint = it.hasColor ? &it.color : nullptr;
+					Theme::draw(o, p->inner, x0, y0, x1, y1, it.alpha, panelTint);
+					Theme::draw(o, p->border, x0, y0, x1, y1, it.alpha, panelTint);
 				}
 				else if (!emptyPanel(it.style))
 				{

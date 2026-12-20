@@ -424,7 +424,7 @@ namespace
 	// Sync Civ4Bloom and 4x MSAA runtime toggles from CLI flags (--bloom, --msaa),
 	// UserProfile graphic options (GRAPHICOPTION_EFFECTS_DISABLED, optional GRAPHICOPTION_BLOOM,
 	// and CyUserProfile anti-aliasing / bloom), and environment variables into Renderer.
-	void syncRendererGraphics(const Options& opt, host::Utility& utility, bool forceProfilePoll = false)
+	void syncRendererGraphics(const Options& opt, host::Utility& utility, bool forceProfilePoll = false, bool allowPython = true)
 	{
 		namespace py = pybind11;
 		using Clock = std::chrono::steady_clock;
@@ -444,7 +444,8 @@ namespace
 		static std::optional<bool> cachedProfileBloom;
 
 		const auto now = Clock::now();
-		if (forceProfilePoll || !polledOnce || (now - lastProfilePoll) >= std::chrono::milliseconds(250))
+		if (allowPython && host::PythonHost::interpreterHeldOnMainThread() &&
+			(forceProfilePoll || !polledOnce || (now - lastProfilePoll) >= std::chrono::milliseconds(250)))
 		{
 			polledOnce = true;
 			lastProfilePoll = now;
@@ -747,7 +748,8 @@ namespace
 			{
 			}
 		};
-		const auto hear = [&] {
+		const auto hear = [&](bool allowPython) {
+			const bool canCallPython = allowPython && host::PythonHost::interpreterHeldOnMainThread();
 			const auto look = window.look();
 			const float closeness = std::clamp((cameraTop - look.distance) / (cameraTop - cameraNearest), 0.0f, 1.0f);
 			sounds.update({ look.x, look.y, look.distance, closeness, look.eyeX, look.eyeY, look.eyeZ }, era);
@@ -759,7 +761,7 @@ namespace
 			window.setMessages(std::move(lines));
 			// (and what the game's controls show of the map)
 			window.setLayers({ ui.showYields, utility.engine().resourceLayer, utility.engine().unitLayer, ui.bareMap, utility.engine().grid });
-			if (persistLayers)
+			if (persistLayers && canCallPython)
 			{
 				const std::array<bool, 5> cur{ utility.engine().grid.load(), ui.showYields.load(),
 					utility.engine().resourceLayer.load(), ui.isScoresVisible(), ui.bareMap.load() };
@@ -781,7 +783,7 @@ namespace
 			};
 			window.setGraphics({ option("GRAPHICOPTION_HEALTH_BARS"), option("GRAPHICOPTION_FROZEN_ANIMATIONS"), !option("GRAPHICOPTION_EFFECTS_DISABLED"),
 				utility.graphicOptionChosen(GC.getInfoTypeForString("GRAPHICOPTION_FULLSCREEN", true)) });
-			syncRendererGraphics(opt, utility);
+			syncRendererGraphics(opt, utility, false, canCallPython);
 		};
 		{
 			std::array<std::string, 3> symbols;
@@ -1218,7 +1220,7 @@ namespace
 				if (!worker.finish())
 				{
 					const auto now = Clock::now();
-					hear();
+					hear(false);
 					window.frame(std::min(std::chrono::duration<float>(now - last).count(), 0.1f));
 					last = now;
 					continue;
@@ -1950,7 +1952,7 @@ namespace
 				}
 				captured = now;
 			}
-			hear();
+			hear(true);
 			window.frame(std::min(std::chrono::duration<float>(now - last).count(), 0.1f));
 			last = now;
 			// Not our turn: the others move, a tenth of a second of the game at a time (or one of

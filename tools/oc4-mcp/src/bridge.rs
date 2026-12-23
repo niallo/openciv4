@@ -71,8 +71,12 @@ impl BridgeClient {
     pub fn read_discovery(&self) -> Option<DiscoveryInfo> {
         let txt = fs::read_to_string(self.config.control_json_path()).ok()?;
         let val: Value = serde_json::from_str(&txt).ok()?;
+        let pid = val.get("pid")?.as_u64()?;
+        if !is_pid_alive(pid) {
+            return None;
+        }
         Some(DiscoveryInfo {
-            pid: val.get("pid")?.as_u64()?,
+            pid,
             port: val.get("port")?.as_u64()? as u16,
             token: val.get("token")?.as_str()?.to_string(),
             mod_folder: val
@@ -396,7 +400,7 @@ impl BridgeClient {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -420,7 +424,7 @@ impl BridgeClient {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -449,5 +453,25 @@ impl BridgeClient {
             let wait = rem.min(Duration::from_millis(250));
             let _ = tokio::time::timeout(wait, rx.recv()).await;
         }
+    }
+}
+
+fn is_pid_alive(pid: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    unsafe {
+        let rc = libc::kill(pid as libc::pid_t, 0);
+        if rc == 0 {
+            return true;
+        }
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        err == libc::EPERM
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
     }
 }

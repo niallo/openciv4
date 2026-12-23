@@ -136,6 +136,9 @@ pub fn format_map_text(val: &Value) -> String {
                         parts.push(format!("units:[{}]", ul.join(",")));
                     }
                 }
+                if n.get("worked").and_then(|v| v.as_bool()) == Some(true) {
+                    parts.push("*worked".into());
+                }
                 if let Some(ylds) = n.get("ylds").and_then(|v| v.as_array()) {
                     if ylds.len() == 3 {
                         parts.push(format!(
@@ -151,6 +154,68 @@ pub fn format_map_text(val: &Value) -> String {
         }
     }
     s
+}
+
+/// Formats `inspect_empire(detail="summary")` for cities/units as ultra-compact TSV (~60% fewer tokens).
+pub fn format_empire_summary_tsv(val: &Value) -> Option<String> {
+    let scope = val.get("scope").and_then(|v| v.as_str())?;
+    let turn = val.get("turn").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let sv = val.get("state_version").and_then(|v| v.as_str()).unwrap_or("");
+    match scope {
+        "cities" => {
+            let cities = val.get("cities").and_then(|v| v.as_array())?;
+            let mut s = format!("Cities T{} [{}] ({} total)\nid|name|xy|pop|grow|F/P/C|hap/hlt|def|build(t)\n", turn, sv, cities.len());
+            for c in cities {
+                let id = c["id"].as_i64().unwrap_or(0);
+                let name = c["name"].as_str().unwrap_or("?");
+                let cap = if c["capital"].as_bool() == Some(true) { "*" } else { "" };
+                let x = c["x"].as_i64().unwrap_or(0);
+                let y = c["y"].as_i64().unwrap_or(0);
+                let pop = c["pop"].as_i64().unwrap_or(0);
+                let grow = c["grow_turns"].as_i64().map(|n| format!("{}t", n)).unwrap_or_else(|| {
+                    let fd = c["food_diff"].as_i64().unwrap_or(0);
+                    if fd < 0 { format!("{}F", fd) } else { "-".into() }
+                });
+                let y0 = c.pointer("/yields/0").and_then(|v| v.as_i64()).unwrap_or(0);
+                let y1 = c.pointer("/yields/1").and_then(|v| v.as_i64()).unwrap_or(0);
+                let y2 = c.pointer("/yields/2").and_then(|v| v.as_i64()).unwrap_or(0);
+                let hap = c["happy_net"].as_i64().unwrap_or(0);
+                let hlt = c["health_net"].as_i64().unwrap_or(0);
+                let def = c["defense"].as_i64().unwrap_or(0);
+                let prod = c["production"].as_str().unwrap_or("IDLE");
+                let pt = c["prod_turns"].as_i64().map(|n| format!("({}t)", n)).unwrap_or_default();
+                let dis = if c["disorder"].as_bool() == Some(true) { "!DISORDER" } else { "" };
+                s.push_str(&format!("{}|{}{} |{},{}|{}|{}|{}/{}/{}|{:+}h/{:+}hl|{}%|{}{}{}\n",
+                    id, name, cap, x, y, pop, grow, y0, y1, y2, hap, hlt, def, prod, pt, dis));
+            }
+            Some(s)
+        }
+        "units" => {
+            let units = val.get("units").and_then(|v| v.as_array())?;
+            let mut s = format!("Units T{} [{}] ({} total)\nid|type|xy|mov|str|hp|xp/lvl|flags\n", turn, sv, units.len());
+            for u in units {
+                let id = u["id"].as_i64().unwrap_or(0);
+                let utype = u["type"].as_str().unwrap_or("?").trim_start_matches("UNIT_");
+                let x = u["x"].as_i64().unwrap_or(0);
+                let y = u["y"].as_i64().unwrap_or(0);
+                let mov = u["moves"].as_f64().unwrap_or(0.0);
+                let max_m = u["max_moves"].as_i64().unwrap_or(0);
+                let str_v = u["str"].as_f64().unwrap_or(0.0);
+                let hp = u["hp"].as_i64().unwrap_or(0);
+                let xp = u["xp"].as_i64().unwrap_or(0);
+                let lvl = u["lvl"].as_i64().unwrap_or(1);
+                let mut flags = Vec::new();
+                if u["idle"].as_bool() == Some(true) { flags.push("IDLE"); }
+                if u["can_promote"].as_bool() == Some(true) { flags.push("PROMO"); }
+                if u["fortified"].as_bool() == Some(true) { flags.push("FORT"); }
+                if u["automated"].as_bool() == Some(true) { flags.push("AUTO"); }
+                s.push_str(&format!("{}|{}|{},{}|{:.1}/{}|{:.1}|{}|{}xp/L{}|{}\n",
+                    id, utype, x, y, mov, max_m, str_v, hp, xp, lvl, flags.join(",")));
+            }
+            Some(s)
+        }
+        _ => None,
+    }
 }
 
 /// Filters a full catalog down to just the requested setup category so we never blow context.
@@ -257,5 +322,22 @@ mod tests {
         assert!(h.contains("T42 (2320 BC)"));
         assert!(h.contains("Iron Working (5t)"));
         assert!(h.contains("+4G/t"));
+    }
+
+    #[test]
+    fn test_format_empire_summary_tsv() {
+        let val = json!({
+            "state_version": "t5.v2",
+            "turn": 5,
+            "scope": "cities",
+            "cities": [
+                {"id": 8192, "name": "Rome", "capital": true, "x": 12, "y": 17, "pop": 2, "grow_turns": 4, "food_diff": 3, "yields": [5, 2, 10], "happy_net": 3, "health_net": 2, "defense": 20, "production": "Worker", "prod_turns": 6, "disorder": false}
+            ]
+        });
+        let tsv = format_empire_summary_tsv(&val).unwrap();
+        assert!(tsv.contains("Rome*"));
+        assert!(tsv.contains("5/2/10"));
+        assert!(tsv.contains("Worker(6t)"));
+        assert!(tsv.len() < 160);
     }
 }

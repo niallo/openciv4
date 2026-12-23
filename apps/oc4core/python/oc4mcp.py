@@ -671,7 +671,7 @@ def _unit_available_actions(unit):
 	return out
 
 
-def _unit_summary(unit, full=False):
+def _unit_summary(unit, full=False, include_actions=False):
 	gc = _gc()
 	uinfo = gc.getUnitInfo(unit.getUnitType())
 	denom = float(gc.getDefineINT('MOVE_DENOMINATOR') or 60)
@@ -713,7 +713,8 @@ def _unit_summary(unit, full=False):
 		entry['combat_class'] = _safe_type(gc.getUnitCombatInfo, unit.getUnitCombatType())
 		entry['cargo'] = unit.getCargo()
 		entry['cargo_space'] = unit.cargoSpace()
-		entry['available_actions'] = _unit_available_actions(unit)
+		if include_actions:
+			entry['available_actions'] = _unit_available_actions(unit)
 	return entry
 
 
@@ -919,7 +920,7 @@ def _rpc_turn_brief(params, host_ctx):
 	if not waiting_on and player.isTurnActive():
 		waiting_on.append('end_turn')
 
-	return {
+	brief = {
 		'state_version': host_ctx.get('state_version', 't%d.v0' % turn),
 		'phase': host_ctx.get('phase', 'human_turn' if player.isTurnActive() else 'ai_turn'),
 		'turn': turn,
@@ -966,6 +967,22 @@ def _rpc_turn_brief(params, host_ctx):
 		'turn_log': turn_log,
 	}
 
+	# Optional single-round-trip bundles for low-latency voice / turn advice
+	includes = set(params.get('include') or [])
+	if includes:
+		if 'cities' in includes:
+			brief['cities'] = [_city_summary(c, full=False) for c in _iter_cities(player)]
+		if 'tech_options' in includes:
+			brief['tech_options'] = _rpc_research({'mode': 'available'}, host_ctx).get('available', [])[:10]
+		if 'local_map' in includes:
+			brief['local_map'] = _rpc_map({'mode': 'region', 'radius': 4, 'omniscient': params.get('omniscient')}, host_ctx)
+		if 'worker_tasks' in includes:
+			brief['worker_tasks'] = _rpc_map({'mode': 'worker_tasks', 'omniscient': params.get('omniscient')}, host_ctx).get('tasks', [])[:10]
+		if 'diplomacy' in includes:
+			brief['met_civs'] = _rpc_diplomacy({'omniscient': params.get('omniscient')}, host_ctx).get('met_civs', [])
+
+	return brief
+
 
 # ---------------------------------------------------------------- Empire inspection
 
@@ -994,10 +1011,17 @@ def _rpc_empire(params, host_ctx):
 		out['cities'] = cities
 	elif scope == 'units':
 		units = []
+		explicit_actions = params.get('include_actions')
+		# Keep main-thread drain fast on late-game empires: only scan all ActionInfos when
+		# explicitly requested, filtered by ids, or total matching units <= 8.
+		matched_units = []
 		for u in _iter_units(player):
 			if ids and u.getID() not in ids:
 				continue
-			us = _unit_summary(u, full=full)
+			matched_units.append(u)
+		want_actions = bool(explicit_actions) if explicit_actions is not None else (full and (bool(ids) or len(matched_units) <= 8))
+		for u in matched_units:
+			us = _unit_summary(u, full=full, include_actions=want_actions)
 			if flt == 'idle' and not us['idle']:
 				continue
 			if flt == 'damaged' and us['hp'] >= us['max_hp']:
@@ -1480,12 +1504,13 @@ def _rpc_map(params, host_ctx):
 	w, h = m.getGridWidth(), m.getGridHeight()
 
 	if mode in ('region', 'city_cross'):
+		target_city = None
 		if mode == 'city_cross':
 			cid = params.get('city_id')
-			city = player.getCity(int(cid)) if cid is not None else None
-			if not city or city.isNone():
+			target_city = player.getCity(int(cid)) if cid is not None else None
+			if not target_city or target_city.isNone():
 				raise ValueError('city not found')
-			cx, cy, rad = city.getX(), city.getY(), 2
+			cx, cy, rad = target_city.getX(), target_city.getY(), 2
 		else:
 			rad = max(1, min(12, int(params.get('radius', 6))))
 			if params.get('x') is not None and params.get('y') is not None:
@@ -1520,11 +1545,22 @@ def _rpc_map(params, host_ctx):
 				if not p or p.isNone() or (not omni and not p.isRevealed(me_team_id, False)):
 					chars.append('?')
 					continue
+				worked = bool(target_city and target_city.isWorkingPlot(p) and not p.isCity())
 				if p.isCity():
 					chars.append('C' if p.getOwner() == me else 'E')
+				elif worked:
+					chars.append('*')
 				else:
 					chars.append(_terrain_char(p))
 				n = _plot_notable(p, me, me_team_id, omni)
+				if worked:
+					if n is None:
+						n = {
+							'x': p.getX(), 'y': p.getY(),
+							'ylds': [p.calculateYield(0, True), p.calculateYield(1, True), p.calculateYield(2, True)],
+							'vis': True,
+						}
+					n['worked'] = True
 				if n:
 					notables.append(n)
 			rows.append('%2d: %s' % (y, ''.join(chars)))
@@ -1534,10 +1570,69 @@ def _rpc_map(params, host_ctx):
 			'map_size': [w, h],
 			'center': [cx, cy],
 			'radius': rad,
-			'legend': '?=fog .=ocean ~=coast g/G=grass/hill p/P=plains/hill d/D=desert/hill t/T=tundra/hill s/S=snow/hill ^=peak C=our_city E=other_city',
+			'legend': '?=fog .=ocean ~=coast g/G=grass/hill p/P=plains/hill d/D=desert/hill t/T=tundra/hill s/S=snow/hill ^=peak C=our_city E=other_city *=worked',
 			'grid': rows,
 			'notables': notables,
 		}
+
+	if mode == 'worker_tasks':
+		# Ranked unimproved tiles inside our cities' fat crosses (high-signal worker advisor)
+		tasks = []
+		seen_plots = set()
+		for c in _iter_cities(player):
+			cname = _clean_text(c.getName())
+			cx, cy = c.getX(), c.getY()
+			for dy in range(-2, 3):
+				for dx in range(-2, 3):
+					if (dx == 0 and dy == 0) or (abs(dx) == 2 and abs(dy) == 2):
+						continue
+					p = m.plot(cx + dx, cy + dy)
+					if not p or p.isNone() or p.isWater() or p.isPeak() or p.isCity():
+						continue
+					key = (p.getX(), p.getY())
+					if key in seen_plots:
+						continue
+					if p.getOwner() != me:
+						continue
+					if p.getImprovementType() >= 0:
+						continue
+					seen_plots.add(key)
+					score = 0
+					reasons = []
+					b = p.getBonusType(me_team_id)
+					if b >= 0:
+						score += 100
+						reasons.append('res:' + _u(gc.getBonusInfo(b).getType()).replace('BONUS_', ''))
+					ft = _feature_tag(p)
+					if ft == 'fp':
+						score += 45
+						reasons.append('flood_plains')
+					elif ft == 'for':
+						score += 20
+						reasons.append('forest_chop')
+					elif ft == 'jng':
+						score += 15
+						reasons.append('jungle_clear')
+					if p.isRiver():
+						score += 25
+						reasons.append('river')
+					if p.isHills():
+						score += 20
+						reasons.append('hill_mine')
+					if c.isWorkingPlot(p):
+						score += 30
+						reasons.append('worked')
+					if score > 0:
+						tasks.append({
+							'x': p.getX(),
+							'y': p.getY(),
+							'city': cname,
+							'priority': score,
+							'ylds': [p.calculateYield(0, True), p.calculateYield(1, True), p.calculateYield(2, True)],
+							'reasons': reasons,
+						})
+		tasks.sort(key=lambda e: e['priority'], reverse=True)
+		return {'state_version': host_ctx.get('state_version'), 'mode': 'worker_tasks', 'tasks': tasks[:20]}
 
 	if mode == 'settle_sites':
 		sites = []
@@ -2053,12 +2148,21 @@ def _rpc_execute_orders(params, host_ctx):
 
 def _rpc_annotate_map(params, host_ctx):
 	action = params.get('action', 'add_sign')
+	if params.get('clear_previous'):
+		oc4host.mcp_clear_advisor()
 	if action == 'clear':
 		oc4host.mcp_clear_advisor()
 	elif action == 'add_sign':
 		x, y = int(params['x']), int(params['y'])
 		label = _u(params.get('label', u'Advisor'))
 		oc4host.engine_sign(x, y, -42, label)
+		if params.get('highlight'):
+			color = params.get('color') or [0.2, 0.9, 1.0, 0.85]
+			r, g, b = float(color[0]), float(color[1]), float(color[2])
+			a = float(color[3]) if len(color) > 3 else 0.85
+			oc4host.engine_mark(x, y, r, g, b, a, 9001, bool(params.get('border', False)))
+		if params.get('focus'):
+			oc4host.mcp_focus_camera(x, y)
 	elif action == 'highlight':
 		x, y = int(params['x']), int(params['y'])
 		color = params.get('color') or [0.2, 0.9, 1.0, 0.85]
@@ -2066,6 +2170,8 @@ def _rpc_annotate_map(params, host_ctx):
 		a = float(color[3]) if len(color) > 3 else 0.85
 		border = bool(params.get('border', False))
 		oc4host.engine_mark(x, y, r, g, b, a, 9001, border)
+		if params.get('focus'):
+			oc4host.mcp_focus_camera(x, y)
 	else:
 		raise ValueError('unknown annotate_map action: %s' % action)
 

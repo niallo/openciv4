@@ -1,7 +1,7 @@
 use crate::bridge::BridgeClient;
 use crate::catalog::CatalogManager;
 use crate::discovery::RuntimeConfig;
-use crate::format::{format_map_text, format_turn_brief, slice_setup_catalog};
+use crate::format::{format_empire_summary_tsv, format_map_text, format_turn_brief, slice_setup_catalog};
 use crate::store::{write_atomic, LocalStore, TurnReminder};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -31,6 +31,7 @@ pub struct AppState {
     pub catalog: CatalogManager,
     pub store: LocalStore,
     pub mode: Arc<RwLock<AgentMode>>,
+    pub brief_cache: Arc<RwLock<Option<(String, Value)>>>,
 }
 
 impl AppState {
@@ -43,13 +44,44 @@ impl AppState {
         } else {
             AgentMode::Copilot
         };
-        Self {
+        let state = Self {
             config,
             bridge,
             catalog,
             store,
             mode: Arc::new(RwLock::new(initial_mode)),
-        }
+            brief_cache: Arc::new(RwLock::new(None)),
+        };
+
+        // Background turn_started pre-fetcher: warms brief_cache in RAM immediately on new turn
+        // so voice/advisor calls return in <1 ms without waiting for a frame drain.
+        let bg = state.clone();
+        tokio::spawn(async move {
+            let mut rx = bg.bridge.subscribe();
+            while let Ok(ev) = rx.recv().await {
+                if ev.event == "turn_started" {
+                    let st = bg.bridge.try_status().await;
+                    let mod_folder = st.get("mod").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Ok(raw) = bg
+                        .bridge
+                        .call("game.turn_brief", bg.with_visibility(json!({})))
+                        .await
+                    {
+                        let sv = raw
+                            .get("state_version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !sv.is_empty() {
+                            let enriched = bg.enrich_turn_brief(raw, mod_folder, None).await;
+                            *bg.brief_cache.write().await = Some((sv, enriched));
+                        }
+                    }
+                }
+            }
+        });
+
+        state
     }
 
     pub async fn current_mode(&self) -> AgentMode {
@@ -179,25 +211,27 @@ pub fn list_tools() -> Value {
         },
         {
             "name": "get_turn_brief",
-            "description": "Primary one-shot per-turn advisor digest (~500 tokens): economy, tech, score/rank, pending popups/diplomacy, idle cities/units, strategic alerts, due reminders, turn delta, and recent turn log.",
+            "description": "Primary one-shot per-turn advisor digest (~400 tokens, RAM pre-fetched on turn_started): economy, tech, score/rank, pending popups/diplomacy, idle cities/units, alerts, reminders, delta, and turn log. Pass include=[...] to bundle cities/tech_options/local_map/worker_tasks/diplomacy in a single round-trip (ideal for voice).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "since_turn": { "type": "integer", "description": "Filter turn log to turns >= since_turn." },
-                    "include_log": { "type": "boolean", "default": true }
+                    "since_turn": { "type": "integer", "description": "Filter turn log & delta from turns >= since_turn." },
+                    "include_log": { "type": "boolean", "default": true },
+                    "include": { "type": "array", "items": { "type": "string", "enum": ["cities", "tech_options", "local_map", "worker_tasks", "diplomacy"] }, "description": "Optional single-round-trip bundle." }
                 }
             }
         },
         {
             "name": "inspect_empire",
-            "description": "Targeted empire deep-dive by scope (cities, units, civics_religion, economy, victory, demographics). Use detail='summary' first, then ids=[...] with detail='full' (units full includes dynamic mod actions/spells).",
+            "description": "Targeted empire deep-dive by scope (cities, units, civics_religion, economy, victory, demographics). detail='summary' returns compact TSV for cities/units (~60% fewer tokens); use ids=[...] with detail='full' for deep drill-down.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "scope": { "type": "string", "enum": ["cities", "units", "civics_religion", "economy", "victory", "demographics"] },
                     "detail": { "type": "string", "enum": ["summary", "full"], "default": "summary" },
                     "ids": { "type": "array", "items": { "type": "integer" } },
-                    "filter": { "type": "string", "enum": ["idle", "workers", "military", "damaged", "settlers"] }
+                    "filter": { "type": "string", "enum": ["idle", "workers", "military", "damaged", "settlers"] },
+                    "include_actions": { "type": "boolean", "description": "For units full: force scanning all dynamic ActionInfos/spells." }
                 },
                 "required": ["scope"]
             }
@@ -225,11 +259,11 @@ pub fn list_tools() -> Value {
         },
         {
             "name": "inspect_map",
-            "description": "Token-efficient fog-of-war-safe map intelligence: compact ASCII grid + sparse notables for a region or city_cross, top settle_sites, visible threats, revealed resources, or known borders.",
+            "description": "Token-efficient fog-of-war-safe map intelligence: compact ASCII grid + sparse notables for region or city_cross (*=worked), ranked settle_sites, worker_tasks (unimproved city tiles), visible threats, revealed resources, or known borders.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "mode": { "type": "string", "enum": ["region", "city_cross", "settle_sites", "threats", "resources", "borders"], "default": "region" },
+                    "mode": { "type": "string", "enum": ["region", "city_cross", "settle_sites", "worker_tasks", "threats", "resources", "borders"], "default": "region" },
                     "x": { "type": "integer" },
                     "y": { "type": "integer" },
                     "radius": { "type": "integer", "default": 6, "minimum": 1, "maximum": 12 },
@@ -260,7 +294,7 @@ pub fn list_tools() -> Value {
         },
         {
             "name": "annotate_map",
-            "description": "Place or clear advisor map signs and colored tile highlights on a dedicated advisor layer inside oc4core, with optional non-intrusive HUD toast.",
+            "description": "Place or clear advisor map signs and colored tile highlights on a dedicated advisor layer inside oc4core, with optional camera focus, auto-clear of previous marks, and HUD toast.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -270,6 +304,9 @@ pub fn list_tools() -> Value {
                     "label": { "type": "string" },
                     "color": { "type": "array", "items": { "type": "number" }, "description": "[r,g,b,a] in 0..1" },
                     "border": { "type": "boolean", "default": false },
+                    "highlight": { "type": "boolean", "default": false, "description": "Also highlight the tile when action='add_sign'." },
+                    "focus": { "type": "boolean", "default": false, "description": "Pan the camera to (x,y) in the same call." },
+                    "clear_previous": { "type": "boolean", "default": false, "description": "Clear old advisor signs/highlights first." },
                     "toast": { "type": "string", "description": "Optional brief HUD banner message (does not pollute turn log)." }
                 },
                 "required": ["action"]
@@ -721,21 +758,52 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
 
         "get_turn_brief" => {
             let since_turn = args.get("since_turn").and_then(|v| v.as_i64());
+            let include_log = args.get("include_log").and_then(|v| v.as_bool()).unwrap_or(true);
+            let has_include = args
+                .get("include")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
             let st = state.bridge.try_status().await;
+            let sv = st.get("state_version").and_then(|v| v.as_str()).unwrap_or("");
+            if since_turn.is_none() && include_log && !has_include && !sv.is_empty() {
+                if let Some((ref cached_sv, ref cached_val)) = *state.brief_cache.read().await {
+                    if cached_sv == sv {
+                        return text_reply(cached_val.clone());
+                    }
+                }
+            }
             let mod_folder = st.get("mod").and_then(|v| v.as_str()).unwrap_or("");
             let raw = state
                 .bridge
                 .call("game.turn_brief", state.with_visibility(args))
                 .await?;
             let enriched = state.enrich_turn_brief(raw, mod_folder, since_turn).await;
+            if since_turn.is_none() && include_log && !has_include {
+                if let Some(new_sv) = enriched.get("state_version").and_then(|v| v.as_str()) {
+                    *state.brief_cache.write().await = Some((new_sv.to_string(), enriched.clone()));
+                }
+            }
             text_reply(enriched)
         }
 
         "inspect_empire" => {
+            let detail = args
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("summary")
+                .to_string();
             let res = state
                 .bridge
                 .call("game.empire", state.with_visibility(args))
                 .await?;
+            if detail == "summary" {
+                if let Some(tsv) = format_empire_summary_tsv(&res) {
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": tsv }]
+                    }));
+                }
+            }
             text_reply(res)
         }
 
@@ -894,6 +962,9 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
             };
 
             let mut res = state.bridge.call("game.execute_orders", args).await?;
+            if res.get("mutated").and_then(|v| v.as_bool()) == Some(true) {
+                *state.brief_cache.write().await = None;
+            }
 
             if wait_next && !dry_run && res.get("ok").and_then(|v| v.as_bool()) == Some(true) {
                 let target_turn = before_turn.map(|t| t + 1);

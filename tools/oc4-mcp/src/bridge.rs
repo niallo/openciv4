@@ -309,6 +309,7 @@ impl BridgeClient {
             .ok_or_else(|| anyhow!("Civ4 Beyond the Sword folder not found; pass --civ4 or set OC4_CIV4_DIR"))?;
 
         let mut cmd = Command::new(&oc4core);
+        cmd.env("OC4_DOCUMENTS", &self.config.documents_dir);
         cmd.arg("--civ4").arg(&civ4);
         if let Some(m) = mod_name.filter(|s| !s.is_empty()) {
             cmd.arg("--mod").arg(m);

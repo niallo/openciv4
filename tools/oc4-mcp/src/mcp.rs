@@ -52,7 +52,7 @@ impl McpDispatcher {
                     "name": "oc4-mcp",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "OpenCiv4 MCP assistant. Start each turn with get_turn_brief (compact ~500-token digest). Use inspect_empire / inspect_research / inspect_diplomacy / inspect_map for targeted drill-downs, annotate_map / focus_camera to highlight tiles in-game, and execute_orders with expected_state_version when asked to act."
+                "instructions": "OpenCiv4 Code-Mode MCP assistant (5 tools). Start each turn with civ4_brief (RAM pre-fetched ~400-token digest). Use civ4_eval to run sandboxed JS against the fair-play 'civ' SDK for deep queries, cross-filtering, combat/path math, map annotations, or atomic order batches (mode='act' + expected_state_version). Use civ4_setup for options/validation/launching/saves/status, civ4_wait_turn to await AI turns, and civ4_plan for persistent strategy notes/reminders/mode."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": list_tools() })),

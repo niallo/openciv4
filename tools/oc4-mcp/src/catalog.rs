@@ -55,6 +55,7 @@ impl CatalogManager {
 
         let tmp = cache.with_extension("dump.json");
         let mut cmd = Command::new(&oc4core);
+        cmd.env("OC4_DOCUMENTS", &self.config.documents_dir);
         cmd.arg("--civ4").arg(&civ4);
         if let Some(m) = mod_name.filter(|s| !s.is_empty()) {
             cmd.arg("--mod").arg(m);

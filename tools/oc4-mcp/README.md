@@ -1,8 +1,10 @@
-# `oc4-mcp` — OpenCiv4 MCP Server
+# `oc4-mcp` — OpenCiv4 Code-Mode MCP Server
 
 A fast, standalone Rust MCP server for **OpenCiv4** (*Civilization IV: Beyond the Sword*, vanilla & mods) designed for agents like **Codex CLI** and **Hermes**.
 
-It connects to `oc4core`'s localhost `ControlServer` (`127.0.0.1`, auto-discovered via `~/Documents/My Games/openciv4/control.json` with a per-session bearer token) and also launches/configures new games or loads saves on demand.
+It embeds a sandboxed **QuickJS** ES2020 engine (`rquickjs`) for **Code Mode** — collapsing the tool surface to **5 tools** while letting agents query, cross-filter, compute combat/path math, annotate the map, and batch orders in a single round-trip.
+
+It connects to `oc4core`'s localhost `ControlServer` (`127.0.0.1`, auto-discovered via `~/Documents/My Games/openciv4/control.json` with a per-session bearer token) and launches/configures new games or loads saves on demand.
 
 ## Building
 
@@ -48,16 +50,21 @@ Or run as a local Streamable HTTP daemon:
 - `--civ4 <PATH>` / `OC4_CIV4_DIR`: Civ4 Beyond the Sword install root
 - `--default-mod <PATH>` / `OC4_DEFAULT_MOD`: default mod folder/name used when a tool omits `mod`
 - `--mod-bin-map <NAME=PATH>`: map a mod name (e.g. `bull`, `mnai`) to its custom `oc4core` build
+- `--documents <PATH>` / `OC4_DOCUMENTS`: override Documents directory (also forwarded to launched `oc4core`)
 - `--http <ADDR>`: serve Streamable HTTP instead of stdio
-- `--read-only`: lock server to read-only advisor mode (disables `execute_orders`)
+- `--read-only`: lock server to read-only advisor mode (blocks `civ4_eval(mode='act')` mutations)
 - `--omniscient`: opt-in debug visibility (automatically disabled in multiplayer)
 
-## Tools Overview (16 Tools)
+## Tool Surface (5 Code-Mode Tools)
 
-- **Setup & Lifecycle**: `list_setup_options`, `validate_game_config`, `start_new_game`, `manage_save`, `get_session_status`, `wait_for_turn`
-- **Strategic Analysis (fair-play by default)**: `get_turn_brief`, `inspect_empire`, `inspect_research`, `inspect_diplomacy`, `inspect_map`, `simulate_or_query`
-- **In-Game Copilot UI**: `annotate_map`, `focus_camera`
-- **Memory & Execution**: `manage_turn_plan`, `execute_orders`
+1. **`civ4_brief`** — Zero-code per-turn strategic digest (~400 tokens, RAM pre-fetched on `turn_started` for `<1 ms` hits): economy, tech, score/rank, pending popups/diplomacy, idle cities/units, alerts, reminders, delta, turn log, and `state_version`. Optional `include=[...]` bundles `cities`, `tech_options`, `local_map`, `worker_tasks`, or `diplomacy` in a single call.
+2. **`civ4_eval`** — Runs sandboxed ES2020 JavaScript in QuickJS against the fair-play `civ` SDK (zero FS/network/process globals, 16 MiB memory cap, 512 KiB stack cap, 150 ms pure-JS CPU interrupt cap, per-script RPC memoization).
+   - `mode="read"` (default): read-only queries + map annotations/camera focus; `civ.order()` throws `ORDERS_DISABLED_IN_READ_MODE`.
+   - `mode="act"`: buffers `civ.order(...)` calls and commits them in **one atomic `game.execute_orders` batch** with `expected_state_version` (and optional `wait_next_turn=true`) **only if the script finishes without throwing**.
+   - `civ` SDK highlights: `civ.status()`, `civ.brief(opts)`, `civ.cities(opts)`, `civ.units(opts)`, `civ.tsv('cities'|'units')`, `civ.economy()`, `civ.civics()`, `civ.victory()`, `civ.demographics()`, `civ.research(mode, targetTech)`, `civ.diplomacy(playerId)`, `civ.map.{region, cityCross, settleSites, workerTasks, threats, resources, borders}`, `civ.combatOdds(...)`, `civ.path(...)`, `civ.plotHelp(...)`, `civ.pedia(...)`, `civ.annotate(...)`, `civ.focusCamera(...)`, `civ.focusEntity(...)`, `civ.order(...)`.
+3. **`civ4_setup`** — Unified lifecycle & setup: `action` in `status`, `list_options`, `validate`, `start_new_game`, `list_saves`, `load_save`, `save_game`.
+4. **`civ4_wait_turn`** — Wait for AI turns to finish (or a diplomacy interrupt) and immediately return the new turn brief.
+5. **`civ4_plan`** — Read/update persistent per-game advisor strategy notes & turn reminders (`My Games/openciv4/mcp/`), or toggle `copilot` vs `advisor` mode.
 
 ## Resources & Prompts
 

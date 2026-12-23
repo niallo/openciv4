@@ -2,6 +2,7 @@ mod bridge;
 mod catalog;
 mod discovery;
 mod format;
+mod js;
 mod mcp;
 mod store;
 mod tools;

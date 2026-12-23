@@ -276,7 +276,7 @@ pub fn slice_setup_catalog(catalog: &Value, category: Option<&str>, map_script: 
                 "victories": catalog["victories"],
                 "options": catalog["options"],
                 "leaders_count": leader_names.len(),
-                "leaders_hint": "Call list_setup_options(category='leaders') for full traits/UU/UB/starting techs, or map_script='<name>' for custom map options.",
+                "leaders_hint": "Call civ4_setup(action='list_options', category='leaders') for full traits/UU/UB/starting techs, or map_script='<name>' for custom map options.",
                 "other_mods": catalog["other_mods"],
                 "saves_count": catalog.get("saves").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
             })

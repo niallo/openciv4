@@ -153,11 +153,21 @@ namespace oc4::host
 			});
 			++marksVersion;
 		}
+		static constexpr int kAdvisorLayer = 9001;
+		static constexpr int kAdvisorSignPlayer = -42;
+
 		void addSign(Sign s)
 		{
 			std::lock_guard lock(marksMutex);
 			std::erase_if(signs, [&](const Sign& o) { return o.x == s.x && o.y == s.y && o.player == s.player && o.core == s.core; });
 			signs.push_back(std::move(s));
+			++marksVersion;
+		}
+		void clearAdvisorMarks()
+		{
+			std::lock_guard lock(marksMutex);
+			std::erase_if(marks, [](const PlotMark& m) { return m.layer == kAdvisorLayer; });
+			std::erase_if(signs, [](const Sign& s) { return s.player == kAdvisorSignPlayer; });
 			++marksVersion;
 		}
 		// The effects the game core sets off (TriggerEffect: a battle's smoke, an explosion, a

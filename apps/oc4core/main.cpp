@@ -50,6 +50,7 @@
 // script and lets the AI play N turns.
 
 #include "AutoEndTurn.h"
+#include "ControlServer.h"
 #include "CrashHandler.h"
 #include "EngineClasses.h"
 #include "GameCoreImports.h"
@@ -74,6 +75,7 @@
 
 #include "CvGameCoreDLL.h"
 #include "CvArtFileMgr.h"
+#include "CvDLLWidgetData.h"
 #include "CvGameAI.h"
 #include "CvPopupInfo.h"
 #include "CvGameTextMgr.h"
@@ -90,6 +92,7 @@
 #include "FAStarNode.h"
 
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include <windows.h>
 #include <fstream>
@@ -121,6 +124,381 @@ namespace
 	// What the program runs as next, when a game leaves for another (the game menu's load,
 	// its main menu): these options with the install's and the mod's of this run.
 	std::optional<std::vector<std::wstring>> g_relaunch;
+
+	host::ControlServer g_control;
+
+	struct McpHostContext
+	{
+		host::Utility* utility = nullptr;
+		host::GameSession* session = nullptr;
+		render::MapWindow* window = nullptr;
+		bool* leave = nullptr;
+		std::string modFolder, civ4Root, mode;
+		std::vector<std::string> maps, otherMods;
+		std::vector<std::pair<fs::path, std::string>> saveFolders;
+	};
+	McpHostContext g_mcpCtx;
+
+	host::NewGameSettings settingsFromPythonDict(const pybind11::dict& d)
+	{
+		namespace py = pybind11;
+		host::NewGameSettings g;
+		const auto text = [&](const char* key, std::string& to) {
+			if (d.contains(key))
+				to = d[key].cast<std::string>();
+		};
+		text("map", g.mapScript);
+		text("size", g.worldSize);
+		text("climate", g.climate);
+		text("sea", g.seaLevel);
+		text("era", g.era);
+		text("speed", g.gameSpeed);
+		text("handicap", g.handicap);
+		text("civ", g.civilization);
+		text("leader", g.leader);
+		if (d.contains("seed"))
+			g.seed = d["seed"].cast<unsigned>();
+		if (d.contains("players"))
+			g.players = d["players"].cast<int>();
+		if (d.contains("advancedStartPoints"))
+			g.advancedStartPoints = d["advancedStartPoints"].cast<int>();
+		if (d.contains("options"))
+			for (const auto& [name, on] : d["options"].cast<py::dict>())
+				g.options.emplace_back(name.cast<std::string>(), on.cast<bool>());
+		if (d.contains("victories"))
+		{
+			for (const py::handle v : d["victories"])
+				g.victories.push_back(v.cast<std::string>());
+			if (g.victories.empty())
+				g.victories.push_back("NONE");
+		}
+		if (d.contains("mapOptions"))
+			for (const auto& [option, value] : d["mapOptions"].cast<py::dict>())
+				g.mapOptions[option.cast<int>()] = value.cast<int>();
+		if (d.contains("slots"))
+			for (const auto& [slot, value] : d["slots"].cast<py::dict>())
+			{
+				const py::dict v = value.cast<py::dict>();
+				host::SlotSetting set;
+				const std::string status = v.contains("status") ? v["status"].cast<std::string>() : "ai";
+				set.status = status == "human" ? host::SlotSetting::Status::Human
+					: status == "closed"       ? host::SlotSetting::Status::Closed
+											   : host::SlotSetting::Status::AI;
+				if (v.contains("civ"))
+					set.civilization = v["civ"].cast<std::string>();
+				if (v.contains("leader"))
+					set.leader = v["leader"].cast<std::string>();
+				if (v.contains("team"))
+					set.team = v["team"].cast<int>();
+				g.slots[slot.cast<int>()] = std::move(set);
+			}
+		return g;
+	}
+
+	host::NewGameSettings parseNewGameJsonText(const std::string& jsonText)
+	{
+		namespace py = pybind11;
+		const py::dict d = py::module_::import("oc4mcp").attr("parse_new_game_json")(jsonText).cast<py::dict>();
+		return settingsFromPythonDict(d);
+	}
+
+	std::vector<std::pair<fs::path, std::string>> defaultSaveFolders()
+	{
+		std::vector<std::pair<fs::path, std::string>> out;
+		if (const fs::path documents = documentsFolder(); !documents.empty())
+		{
+			const fs::path bts = documents / L"My Games" / L"Beyond the Sword" / L"Saves";
+			out = { { bts / L"single", "single" }, { bts / L"single" / L"auto", "auto" }, { bts / L"multi", "multi" },
+				{ documents / L"My Games" / L"openciv4" / L"Saves" / L"auto", "openciv4 auto" } };
+		}
+		return out;
+	}
+
+	void registerMcpHostFunctions()
+	{
+		namespace py = pybind11;
+		auto host = py::reinterpret_borrow<py::module_>(PyImport_AddModule("oc4host"));
+
+		host.def("mcp_is_multiplayer", [] { return host::Net::get().active(); });
+		host.def("mcp_state_version", [] { return g_control.status().stateVersion(); });
+		host.def("mcp_bump_version", [] { return g_control.bumpVersion(); });
+		host.def("mcp_clear_advisor", [] {
+			if (g_mcpCtx.utility)
+				g_mcpCtx.utility->engine().clearAdvisorMarks();
+		});
+		host.def("mcp_focus_camera", [](int x, int y) {
+			if (g_mcpCtx.window)
+				g_mcpCtx.window->centerOn(x, y);
+			else if (g_mcpCtx.utility)
+			{
+				g_mcpCtx.utility->gameInterface().lookAtX = x;
+				g_mcpCtx.utility->gameInterface().lookAtY = y;
+			}
+		});
+		host.def("mcp_plot_help", [](int x, int y) {
+			CvPlot* plot = GC.getMap().plot(x, y);
+			if (!plot)
+				return std::string();
+			CvWStringBuffer help;
+			GAMETEXT.getPlotHelp(plot, nullptr, nullptr, false, help);
+			return host::gameText(help.getCString());
+		});
+		host.def("mcp_widget_help", [](int widget, int data1, int data2, bool option) {
+			CvWStringBuffer help;
+			CvWidgetDataStruct w{ data1, data2, option, static_cast<WidgetTypes>(widget) };
+			CvDLLWidgetData::getInstance().parseHelp(help, w);
+			return host::gameText(help.getCString());
+		});
+		host.def("mcp_can_handle_action", [](int action, int x, int y) {
+			CvPlot* plot = (x >= 0 && y >= 0) ? GC.getMap().plot(x, y) : nullptr;
+			return GC.getGame().canHandleAction(action, plot);
+		});
+		host.def("mcp_handle_action", [](int action, bool shift, bool ctrl, bool alt) {
+			if (!g_mcpCtx.utility)
+				return false;
+			g_mcpCtx.utility->setModifierKeys(shift, ctrl, alt);
+			const bool ok = GC.getGame().canHandleAction(action);
+			if (ok)
+				GC.getGame().handleAction(action);
+			g_mcpCtx.utility->setModifierKeys(false, false, false);
+			return ok;
+		});
+		host.def("mcp_push_mission", [](int owner, int unitId, int mission, int data1, int data2, int flags, bool append) {
+			if (!g_mcpCtx.utility)
+				return false;
+			CvUnit* u = CvPlayerAI::getPlayerNonInl(static_cast<PlayerTypes>(owner)).getUnit(unitId);
+			if (!u)
+				return false;
+			auto& ui = g_mcpCtx.utility->gameInterface();
+			ui.selectUnit(u, true, false, false);
+			if (mission == MISSION_MOVE_TO)
+			{
+				CvPlot* plot = GC.getMap().plot(data1, data2);
+				if (!plot)
+					return false;
+				GC.getGame().selectionListMove(plot, false, append, false);
+				return true;
+			}
+			GC.getGame().selectionListGameNetMessage(GAMEMESSAGE_PUSH_MISSION, mission, data1, data2, flags, false, append);
+			return true;
+		});
+		host.def("mcp_generate_path", [](int owner, int unitId, int destX, int destY) -> py::object {
+			CvUnit* u = CvPlayerAI::getPlayerNonInl(static_cast<PlayerTypes>(owner)).getUnit(unitId);
+			if (!u)
+				return py::none();
+			CvSelectionGroup* group = u->getGroup();
+			const CvPlot* from = u->plot();
+			if (!group || !from)
+				return py::none();
+			FAStar* finder = &GC.getInterfacePathFinder();
+			gDLL->getFAStarIFace()->SetData(finder, group);
+			const bool found = u->getDomainType() != DOMAIN_AIR &&
+				gDLL->getFAStarIFace()->GeneratePath(finder, from->getX(), from->getY(), destX, destY, false, MOVE_DECLARE_WAR, true);
+			if (!found)
+				return py::none();
+			py::list plots;
+			int turns = 0;
+			std::vector<std::pair<int, int>> pts;
+			for (const FAStarNode* n = gDLL->getFAStarIFace()->GetLastNode(finder); n; n = n->m_pParent)
+			{
+				if (pts.empty())
+					turns = n->m_iData2;
+				pts.emplace_back(n->m_iX, n->m_iY);
+			}
+			std::ranges::reverse(pts);
+			for (const auto& [px, py_coord] : pts)
+				plots.append(py::make_tuple(px, py_coord));
+			return py::make_tuple(turns, plots);
+		});
+		host.def("mcp_popup_info", []() -> py::object {
+			if (!g_mcpCtx.utility)
+				return py::none();
+			const auto* p = g_mcpCtx.utility->gameInterface().shownPopup();
+			if (!p)
+				return py::none();
+			py::dict d;
+			d["serial"] = p->serial;
+			d["ok_button"] = p->okButton;
+			d["header"] = host::gameText(p->header.c_str());
+			py::list items;
+			for (size_t i = 0; i < p->items.size(); ++i)
+			{
+				const auto& it = p->items[i];
+				py::dict entry;
+				entry["index"] = int(i);
+				const char* kind = "text";
+				switch (it.kind)
+				{
+				case host::Interface::Popup::Item::Kind::Text: kind = "text"; break;
+				case host::Interface::Popup::Item::Kind::Button: kind = "button"; break;
+				case host::Interface::Popup::Item::Kind::Radio: kind = "radio"; break;
+				case host::Interface::Popup::Item::Kind::Check: kind = "check"; break;
+				case host::Interface::Popup::Item::Kind::Separator: kind = "separator"; break;
+				case host::Interface::Popup::Item::Kind::Image: kind = "image"; break;
+				case host::Interface::Popup::Item::Kind::Edit: kind = "edit"; break;
+				}
+				entry["kind"] = kind;
+				entry["text"] = host::gameText(it.text.c_str());
+				entry["help"] = host::gameText(it.help.c_str());
+				entry["id"] = it.id;
+				entry["checked"] = it.checked;
+				items.append(entry);
+			}
+			d["items"] = items;
+			return d;
+		});
+		host.def("mcp_popup_answer", [](int item, std::vector<int> radioItems, std::vector<int> checkedItems, std::vector<std::pair<int, std::string>> editsUtf8) {
+			if (!g_mcpCtx.utility)
+				return;
+			std::vector<std::pair<int, std::wstring>> edits;
+			for (const auto& [idx, s] : editsUtf8)
+				edits.emplace_back(idx, std::wstring(s.begin(), s.end()));
+			g_mcpCtx.utility->gameInterface().answerPopup(item, radioItems, checkedItems, edits);
+		});
+		host.def("mcp_popup_dismiss", [] {
+			if (g_mcpCtx.utility)
+				g_mcpCtx.utility->gameInterface().dismissPopup();
+		});
+		host.def("mcp_save_game", [](const std::string& reqPath) -> std::string {
+			if (!g_mcpCtx.session)
+				throw std::runtime_error("no active game session");
+			fs::path dest;
+			if (!reqPath.empty())
+				dest = fs::path(std::u8string(reqPath.begin(), reqPath.end()));
+			else
+			{
+				CvGame& g = GC.getGame();
+				const CvPlayerAI& p = CvPlayerAI::getPlayerNonInl(g.getActivePlayer());
+				CvWString date;
+				CvGameTextMgr::GetInstance().setYearStr(date, g.getGameTurn(), true, g.getCalendar(), GC.getDefineINT("START_YEAR"), g.getGameSpeedType());
+				std::string name = host::gameText(p.getName()) + " " + host::gameText(date.c_str());
+				for (char& c : name)
+					if (c && std::strchr("\\/:*?\"<>|", c))
+						c = '_';
+				dest = documentsFolder() / L"My Games" / L"Beyond the Sword" / L"Saves" / L"single" /
+					fs::path(std::u8string(name.begin(), name.end()) + u8".CivBeyondSwordSave");
+			}
+			fs::create_directories(dest.parent_path());
+			g_mcpCtx.session->saveGame(dest);
+			return utf8Path(dest);
+		});
+		host.def("mcp_check_new_game", [](const std::string& cfgJson) -> std::string {
+			if (!g_mcpCtx.session)
+				return "no game session available";
+			try
+			{
+				const host::NewGameSettings s = parseNewGameJsonText(cfgJson);
+				g_mcpCtx.session->checkNewGame(s);
+				return {};
+			}
+			catch (const std::exception& e)
+			{
+				return e.what();
+			}
+		});
+		host.def("mcp_request_load", [](const std::string& path) {
+			const fs::path p = fs::path(std::u8string(path.begin(), path.end()));
+			g_relaunch = std::vector<std::wstring>{ L"--play", L"--load", p.wstring() };
+			if (g_mcpCtx.leave)
+				*g_mcpCtx.leave = true;
+		});
+		host.def("mcp_request_new_game", [](const std::string& cfgJson, bool headless) {
+			const fs::path dir = documentsFolder() / L"My Games" / L"openciv4" / L"mcp";
+			std::error_code ec;
+			fs::create_directories(dir, ec);
+			const fs::path cfgPath = dir / L"pending_new_game.json";
+			{
+				std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
+				out.write(cfgJson.data(), std::streamsize(cfgJson.size()));
+			}
+			g_relaunch = std::vector<std::wstring>{ headless ? L"--headless-play" : L"--play", L"--new-game-json", cfgPath.wstring() };
+			if (g_mcpCtx.leave)
+				*g_mcpCtx.leave = true;
+		});
+		host.def("mcp_request_quit", [] {
+			if (g_mcpCtx.leave)
+				*g_mcpCtx.leave = true;
+		});
+	}
+
+	std::string dispatchMcpRpc(const std::string& rawLine)
+	{
+		namespace py = pybind11;
+		py::dict ctx;
+		const auto st = g_control.status();
+		ctx["state_version"] = st.stateVersion();
+		ctx["phase"] = st.phase;
+		ctx["mod"] = g_mcpCtx.modFolder;
+		py::list pyMaps;
+		for (const auto& m : g_mcpCtx.maps)
+			pyMaps.append(m);
+		ctx["maps"] = pyMaps;
+		py::list pyMods;
+		for (const auto& m : g_mcpCtx.otherMods)
+			pyMods.append(m);
+		ctx["other_mods"] = pyMods;
+		py::list pySaves;
+		for (const auto& [folder, label] : g_mcpCtx.saveFolders)
+			pySaves.append(py::make_tuple(utf8Path(folder), label));
+		ctx["save_folders"] = pySaves;
+		const py::object res = py::module_::import("oc4mcp").attr("handle_rpc")(rawLine, ctx);
+		return res.cast<std::string>();
+	}
+
+	void refreshControlStatus(bool inGame, bool workerBusy)
+	{
+		if (!g_control.active())
+			return;
+		auto st = g_control.status();
+		st.mod = g_mcpCtx.modFolder;
+		st.civ4 = g_mcpCtx.civ4Root;
+		st.mode = g_mcpCtx.mode;
+		st.multiplayer = host::Net::get().active();
+		st.waitingOn.clear();
+		if (!inGame)
+		{
+			st.phase = "menu";
+			st.turn = -1;
+			st.activePlayer = -1;
+			st.year.clear();
+			g_control.updateStatus(st);
+			return;
+		}
+		if (workerBusy)
+		{
+			st.phase = "ai_turn";
+			g_control.updateStatus(st);
+			return;
+		}
+		CvGame& game = GC.getGame();
+		const PlayerTypes me = game.getActivePlayer();
+		st.turn = game.getGameTurn();
+		st.activePlayer = int(me);
+		if (me != NO_PLAYER)
+		{
+			CvWString date;
+			CvGameTextMgr::GetInstance().setDateStr(date, st.turn, false, game.getCalendar(), GC.getDefineINT("START_YEAR"), game.getGameSpeedType());
+			st.year = host::gameText(date.c_str());
+			const CvPlayerAI& pl = CvPlayerAI::getPlayerNonInl(me);
+			if (game.getGameState() == GAMESTATE_OVER || !pl.isAlive())
+				st.phase = "game_over";
+			else if (pl.isTurnActive())
+				st.phase = "human_turn";
+			else
+				st.phase = "ai_turn";
+			if (g_mcpCtx.utility)
+			{
+				auto& ui = g_mcpCtx.utility->gameInterface();
+				if (ui.shownPopup())
+					st.waitingOn.push_back("popup");
+				if (g_mcpCtx.utility->diplomacy().active())
+					st.waitingOn.push_back("diplomacy");
+				if (ui.isEndTurnMessage())
+					st.waitingOn.push_back("end_turn");
+			}
+		}
+		g_control.updateStatus(st);
+	}
 
 	struct Options
 	{
@@ -164,6 +542,12 @@ namespace
 		int hostPort = 0;
 		int humans = 2;
 		std::string join;
+		fs::path newGameJson;
+		fs::path dumpCatalog;
+		int controlPort = 0;
+		std::string controlToken;
+		bool noControl = false;
+		bool headlessPlay = false;
 	};
 
 	fs::path exeFolder()
@@ -244,9 +628,12 @@ namespace
 					throw std::runtime_error("missing value for an option");
 				return argv[++i];
 			};
-			if (a == L"--civ4" || a == L"--mod" || a == L"--python-home" || a == L"--log-dir" || a == L"--view-size" || a == L"--ui-scale")
+			if (a == L"--civ4" || a == L"--mod" || a == L"--python-home" || a == L"--log-dir" || a == L"--view-size" || a == L"--ui-scale" ||
+				a == L"--control-port" || a == L"--control-token")
 				if (i + 1 < argc)
 					o.kept.insert(o.kept.end(), { a, argv[i + 1] });
+			if (a == L"--no-control")
+				o.kept.push_back(a);
 			if (a == L"--civ4")
 				o.civ4Root = next();
 			else if (a == L"--mod")
@@ -309,7 +696,31 @@ namespace
 			else if (a == L"--probe-save")
 				o.probeSave = next();
 			else if (a == L"--civ")
-				o.game.civilization = next().string(); // (the human's: CIVILIZATION_..., a scenario's player of it)
+				o.game.civilization = host::setup::typeName(next().string(), "CIVILIZATION_"); // (the human's: CIVILIZATION_..., a scenario's player of it)
+			else if (a == L"--leader")
+				o.game.leader = host::setup::typeName(next().string(), "LEADER_");
+			else if (a == L"--speed")
+				o.game.gameSpeed = host::setup::typeName(next().string(), "GAMESPEED_");
+			else if (a == L"--handicap")
+				o.game.handicap = host::setup::typeName(next().string(), "HANDICAP_");
+			else if (a == L"--climate")
+				o.game.climate = host::setup::typeName(next().string(), "CLIMATE_");
+			else if (a == L"--sea-level")
+				o.game.seaLevel = host::setup::typeName(next().string(), "SEALEVEL_");
+			else if (a == L"--era")
+				o.game.era = host::setup::typeName(next().string(), "ERA_");
+			else if (a == L"--new-game-json")
+				o.newGameJson = next();
+			else if (a == L"--dump-catalog")
+				o.dumpCatalog = next();
+			else if (a == L"--control-port")
+				o.controlPort = std::stoi(next().wstring());
+			else if (a == L"--control-token")
+				o.controlToken = next().string();
+			else if (a == L"--no-control")
+				o.noControl = true;
+			else if (a == L"--headless-play")
+				o.headlessPlay = true;
 			else if (a == L"--seed")
 				o.game.seed = static_cast<unsigned>(std::stoul(next().wstring()));
 			else if (a == L"--view")
@@ -415,9 +826,11 @@ namespace
 		if (o.civ4Root.empty())
 			throw std::runtime_error("Beyond the Sword not found: pass --civ4 <folder with Assets, Warlords, Beyond the Sword> or set OC4_CIV4_DIR");
 		// The engine works in the Beyond the Sword folder: resolve command line paths first.
-		for (fs::path* p : { &o.civ4Root, &o.pythonHome, &o.logDir, &o.probeSave, &o.load, &o.save, &o.exec, &o.execFirst, &o.profileOut, &o.screenshot })
+		for (fs::path* p : { &o.civ4Root, &o.pythonHome, &o.logDir, &o.probeSave, &o.load, &o.save, &o.exec, &o.execFirst, &o.profileOut, &o.screenshot, &o.newGameJson })
 			if (!p->empty())
 				*p = fs::absolute(*p);
+		if (!o.dumpCatalog.empty() && o.dumpCatalog != L"-")
+			o.dumpCatalog = fs::absolute(o.dumpCatalog);
 		return o;
 	}
 
@@ -1201,6 +1614,18 @@ namespace
 		// (development: OC4_SHOT_EVERY=s with --screenshot saves a frame each s seconds beside it, <name>_<n>.png)
 		const double shotEvery = std::getenv("OC4_SHOT_EVERY") && !opt.screenshot.empty() ? std::atof(std::getenv("OC4_SHOT_EVERY")) : 0;
 		int shots = 0;
+		g_mcpCtx.utility = &utility;
+		g_mcpCtx.session = &session;
+		g_mcpCtx.window = &window;
+		g_mcpCtx.leave = &leave;
+		g_mcpCtx.mode = "play";
+		struct ClearMcpPlay
+		{
+			~ClearMcpPlay() { g_mcpCtx.window = nullptr; g_mcpCtx.leave = nullptr; }
+		} clearMcpPlay;
+		uint64_t mcpInputs = window.inputCount();
+		int mcpLastTurn = -1;
+		std::string mcpLastPhase;
 		while (!leave && window.pump() && (opt.viewSeconds <= 0 || std::chrono::duration<double>(Clock::now() - start).count() < opt.viewSeconds))
 		{
 			++frames;
@@ -1217,6 +1642,7 @@ namespace
 			}
 			if (worker.running())
 			{
+				refreshControlStatus(true, true);
 				if (!worker.finish())
 				{
 					const auto now = Clock::now();
@@ -1229,6 +1655,35 @@ namespace
 				window.setBusy(false);
 				window.askHelp();
 				captured = {};
+			}
+			if (g_control.active())
+			{
+				if (const uint64_t curInputs = window.inputCount(); curInputs != mcpInputs)
+				{
+					mcpInputs = curInputs;
+					g_control.bumpVersion();
+				}
+				refreshControlStatus(true, false);
+				const auto st = g_control.status();
+				if (st.phase == "human_turn" && (mcpLastTurn != st.turn || mcpLastPhase != "human_turn"))
+				{
+					mcpLastTurn = st.turn;
+					g_control.bumpVersion();
+					const auto updated = g_control.status();
+					g_control.notify("turn_started", "{\"turn\":" + std::to_string(updated.turn) + ",\"state_version\":\"" +
+						host::ControlServer::jsonEscape(updated.stateVersion()) + "\",\"active_player\":" + std::to_string(updated.activePlayer) + "}");
+				}
+				if (mcpLastPhase != st.phase)
+				{
+					mcpLastPhase = st.phase;
+					const auto cur = g_control.status();
+					g_control.notify("phase_changed", "{\"phase\":\"" + host::ControlServer::jsonEscape(cur.phase) + "\",\"turn\":" + std::to_string(cur.turn) +
+						",\"state_version\":\"" + host::ControlServer::jsonEscape(cur.stateVersion()) + "\"}");
+				}
+				if (g_control.drain(dispatchMcpRpc, 8) > 0)
+					captured = {};
+				if (leave)
+					break;
 			}
 			// Multiplayer: a player whose link broke is an AI player from the next frame on; a lost
 			// host leaves this game to itself, the other humans played by the AI.
@@ -2171,10 +2626,27 @@ namespace
 			sounds.start(s && std::string_view(s) == "mute");
 		sounds.setTalkMusic(-1, utility.audioScripts().index("AS2D_OPENING_MENU", AUDIOTAG_2DSCRIPT));
 		std::optional<host::MenuChoice> choice;
+		bool menuLeave = false;
+		g_mcpCtx.utility = &utility;
+		g_mcpCtx.window = &window;
+		g_mcpCtx.leave = &menuLeave;
+		g_mcpCtx.mode = "menu";
+		struct ClearMcpMenu
+		{
+			~ClearMcpMenu() { g_mcpCtx.window = nullptr; g_mcpCtx.leave = nullptr; }
+		} clearMcpMenu;
+		refreshControlStatus(false, false);
 		auto last = Clock::now(), typed = last;
 		const auto start = last;
-		while (!choice && window.pump())
+		while (!choice && !menuLeave && window.pump())
 		{
+			if (g_control.active())
+			{
+				refreshControlStatus(false, false);
+				g_control.drain(dispatchMcpRpc, 8);
+				if (menuLeave)
+					break;
+			}
 			const auto now = Clock::now();
 			if (opt.viewSeconds > 0 && std::chrono::duration<double>(now - start).count() > opt.viewSeconds)
 				break;
@@ -2242,6 +2714,61 @@ namespace
 		window.setUiWheel({});
 		sounds.setTalkMusic(-1, -1);
 		return choice;
+	}
+
+	void runHeadlessPlay(const Options& opt, host::GameSession& session, host::Utility& utility)
+	{
+		CvGame& game = GC.getGame();
+		host::Interface& ui = utility.gameInterface();
+		bool leave = false;
+		g_mcpCtx.utility = &utility;
+		g_mcpCtx.session = &session;
+		g_mcpCtx.window = nullptr;
+		g_mcpCtx.leave = &leave;
+		g_mcpCtx.mode = "headless";
+		struct ClearMcpHeadless
+		{
+			~ClearMcpHeadless() { g_mcpCtx.leave = nullptr; }
+		} clearMcpHeadless;
+
+		int lastTurn = -1;
+		std::string lastPhase;
+		const auto start = std::chrono::steady_clock::now();
+		while (!leave && (opt.viewSeconds <= 0 || std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < opt.viewSeconds))
+		{
+			const PlayerTypes me = game.getActivePlayer();
+			CvPlayerAI& player = CvPlayerAI::getPlayerNonInl(me);
+			if (player.isTurnActive())
+			{
+				ui.updatePopups(me);
+				session.update();
+			}
+			else if (game.getGameState() != GAMESTATE_OVER && !utility.diplomacy().active())
+			{
+				refreshControlStatus(true, true);
+				session.update();
+			}
+			refreshControlStatus(true, false);
+			const auto st = g_control.status();
+			if (st.phase == "human_turn" && (lastTurn != st.turn || lastPhase != "human_turn"))
+			{
+				lastTurn = st.turn;
+				g_control.bumpVersion();
+				const auto updated = g_control.status();
+				g_control.notify("turn_started", "{\"turn\":" + std::to_string(updated.turn) + ",\"state_version\":\"" +
+					host::ControlServer::jsonEscape(updated.stateVersion()) + "\",\"active_player\":" + std::to_string(updated.activePlayer) + "}");
+			}
+			if (lastPhase != st.phase)
+			{
+				lastPhase = st.phase;
+				const auto cur = g_control.status();
+				g_control.notify("phase_changed", "{\"phase\":\"" + host::ControlServer::jsonEscape(cur.phase) + "\",\"turn\":" + std::to_string(cur.turn) +
+					",\"state_version\":\"" + host::ControlServer::jsonEscape(cur.stateVersion()) + "\"}");
+			}
+			const size_t drained = g_control.drain(dispatchMcpRpc, 16);
+			if (drained == 0 && (player.isTurnActive() || game.getGameState() == GAMESTATE_OVER || utility.diplomacy().active()))
+				Sleep(10);
+		}
 	}
 
 	// The map in a window while the AI plays, or rendered into a file.
@@ -2350,7 +2877,7 @@ int wmain(int argc, wchar_t** argv)
 	host::installCrashHandler();
 	try
 	{
-		const Options opt = [&] {
+		Options opt = [&] {
 			Options o = parseArgs(argc, argv);
 			// Started as a game is (no options) by a program that has only played mods: the last of them
 			// (its game core reads no other).
@@ -2452,6 +2979,7 @@ int wmain(int argc, wchar_t** argv)
 		stage("Python 2.7 + DLLPublishToPython", [&] {
 			python.start(opt.pythonHome);
 			host::registerEngineClasses(utility);
+			registerMcpHostFunctions();
 			// A mod outside the game's Mods folder: BUG looks for its folder (configs, INI files)
 			// under Mods by name, as the replay gives no name this early; its CvModFolder module
 			// gives it the mod's own folder instead (os.path.join keeps an absolute path).
@@ -2524,6 +3052,60 @@ int wmain(int argc, wchar_t** argv)
 			"print >>out, '  audio script ids: America select %d, action %d' % (c.getSelectionSoundScriptId(), c.getActionSoundScriptId())\n"
 			"print >>out, '  define MAX_CIV_PLAYERS = %d, START_YEAR = %d' % (gc.getMAX_CIV_PLAYERS(), gc.getDefineINT('START_YEAR'))\n");
 
+		{
+			std::set<std::string> seen;
+			for (const fs::path& dir : mapDirs)
+			{
+				std::error_code ec;
+				for (const auto& e : fs::directory_iterator(dir, ec))
+					if (e.is_regular_file() && lowerAscii(utf8Path(e.path().extension())) == ".py" && seen.insert(lowerAscii(utf8Path(e.path().stem()))).second)
+						g_mcpCtx.maps.push_back(utf8Path(e.path().stem()));
+			}
+			g_mcpCtx.modFolder = modFolder;
+			g_mcpCtx.civ4Root = utf8Path(opt.civ4Root);
+			g_mcpCtx.saveFolders = defaultSaveFolders();
+			g_mcpCtx.utility = &utility;
+			for (const KnownMod& m : readKnownMods())
+				if (m.folder != modFolder)
+					g_mcpCtx.otherMods.push_back(m.folder);
+		}
+
+		if (!opt.dumpCatalog.empty())
+		{
+			namespace py = pybind11;
+			py::list pyMaps, pyMods, pySaves;
+			for (const auto& m : g_mcpCtx.maps)
+				pyMaps.append(m);
+			for (const auto& m : g_mcpCtx.otherMods)
+				pyMods.append(m);
+			for (const auto& [folder, label] : g_mcpCtx.saveFolders)
+				pySaves.append(py::make_tuple(utf8Path(folder), label));
+			const std::string jsonOut = py::module_::import("oc4mcp")
+				.attr("dump_catalog_json")(pyMaps, modFolder, pySaves, pyMods)
+				.cast<std::string>();
+			if (opt.dumpCatalog == L"-")
+			{
+				std::fwrite(jsonOut.data(), 1, jsonOut.size(), stdout);
+				std::fputc('\n', stdout);
+			}
+			else
+			{
+				std::error_code ec;
+				fs::create_directories(opt.dumpCatalog.parent_path(), ec);
+				std::ofstream out(opt.dumpCatalog, std::ios::binary | std::ios::trunc);
+				if (!out)
+					throw std::runtime_error("cannot write catalog: " + utf8Path(opt.dumpCatalog));
+				out.write(jsonOut.data(), std::streamsize(jsonOut.size()));
+			}
+			return 0;
+		}
+
+		if (!opt.newGameJson.empty())
+		{
+			const auto bytes = readWholeFile(opt.newGameJson);
+			opt.game = parseNewGameJsonText(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+		}
+
 		if (!opt.probeSave.empty())
 		{
 			host::GameSession session(utility, python);
@@ -2531,9 +3113,10 @@ int wmain(int argc, wchar_t** argv)
 			session.probeSave(opt.probeSave);
 		}
 
-		if (opt.turns > 0 || !opt.load.empty() || opt.view || opt.menu || !opt.save.empty())
+		if (opt.turns > 0 || !opt.load.empty() || opt.view || opt.menu || !opt.save.empty() || opt.headlessPlay)
 		{
 			host::GameSession session(utility, python);
+			g_mcpCtx.session = &session;
 			session.setModFolder(modFolder);
 			if (opt.randLog)
 				GC.getLogging() = GC.getRandLogging() = true;
@@ -2541,36 +3124,44 @@ int wmain(int argc, wchar_t** argv)
 				session.initEngine();
 				return true;
 			});
+			const bool wantControl = !opt.noControl && (opt.menu || opt.play || opt.view || opt.headlessPlay || opt.controlPort > 0);
+			if (wantControl)
+			{
+				const fs::path discovery = documentsFolder().empty()
+					? fs::path()
+					: (documentsFolder() / L"My Games" / L"openciv4" / L"control.json");
+				const std::string modeStr = opt.menu ? "menu" : opt.headlessPlay ? "headless" : opt.play ? "play" : "view";
+				if (g_control.start(static_cast<uint16_t>(opt.controlPort), opt.controlToken, discovery, modFolder, utf8Path(opt.civ4Root), modeStr))
+					std::printf("  control bridge: 127.0.0.1:%u (%s)\n", unsigned(g_control.port()), utf8Path(discovery).c_str());
+				else
+					std::printf("  control bridge: failed to bind port %d\n", opt.controlPort);
+			}
 			// The menu first: what it chooses is played as with --play, in its window.
 			Options played = opt;
 			std::optional<render::MapWindow> menuWindow;
+			bool skipGameLaunch = false;
 			if (opt.menu)
 			{
 				menuWindow.emplace(assets, opt.viewWidth, opt.viewHeight, !opt.screenshot.empty());
-				std::vector<std::string> maps;
-				std::set<std::string> seen;
-				for (const fs::path& dir : mapDirs)
-				{
-					std::error_code ec;
-					for (const auto& e : fs::directory_iterator(dir, ec))
-						if (e.is_regular_file() && lowerAscii(utf8Path(e.path().extension())) == ".py" && seen.insert(lowerAscii(utf8Path(e.path().stem()))).second)
-							maps.push_back(utf8Path(e.path().stem()));
-				}
+				const std::vector<std::string>& maps = g_mcpCtx.maps;
 				const std::string title = modDir ? utf8Path(modDir->filename()) : "Civilization IV: Beyond the Sword";
 				rememberMod({ modFolder, opt.mod.value_or(fs::path()), thisProgram() });
 				const std::vector<KnownMod> mods = readKnownMods();
-				std::vector<std::string> otherMods;
-				for (const KnownMod& m : mods)
-					if (m.folder != modFolder)
-						otherMods.push_back(m.folder);
+				const std::vector<std::string>& otherMods = g_mcpCtx.otherMods;
 				// (a save that cannot be played here: the menu again, saying why)
 				std::string message;
 				Options menuOpt = opt;
 				for (;;)
 				{
 					const auto choice = runMenu(menuOpt, *menuWindow, utility, title, maps, otherMods, played.viewKeys, message);
+					if (g_relaunch)
+					{
+						skipGameLaunch = true;
+						break;
+					}
 					if (!choice || choice->kind == host::MenuChoice::Kind::Exit)
 					{
+						g_control.stop();
 						std::printf("\nmenu: %s\n", choice ? "exit" : "closed");
 						return 0;
 					}
@@ -2638,6 +3229,8 @@ int wmain(int argc, wchar_t** argv)
 					}
 				}
 			}
+			if (!skipGameLaunch)
+			{
 			// Joining a multiplayer game: the host's save, loaded as any other.
 			host::Net::Welcome joined;
 			if (!played.join.empty())
@@ -2747,11 +3340,16 @@ int wmain(int argc, wchar_t** argv)
 			}
 			if (played.view)
 				runMapView(played, assets, session, utility, menuWindow ? &*menuWindow : nullptr);
+			else if (played.headlessPlay)
+				runHeadlessPlay(played, session, utility);
 			if (!opt.save.empty() && opt.saveAt < 0)
 				stage("save game", [&] {
 					session.saveGame(opt.save);
 					return true;
 				});
+			}
+			g_control.stop();
+			g_mcpCtx.session = nullptr;
 		}
 
 		if (!opt.exec.empty())
@@ -2763,6 +3361,7 @@ int wmain(int argc, wchar_t** argv)
 		std::printf("\n");
 		host::printUnimplementedSummary();
 		// (another game, or the main menu: the program again, for it)
+		g_control.stop();
 		if (g_relaunch)
 		{
 			std::vector<std::wstring> args = opt.kept;

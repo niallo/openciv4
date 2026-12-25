@@ -1776,7 +1776,20 @@ if _walls:
 			if (const auto it = std::ranges::find(m_items, file, &Item::movie); it != m_items.end())
 				scriptInput(*it, kMovieDone, 0, 0, false, false, false, false);
 		for (const auto& click : window.takeUiClicks())
-			if (click.item < 0)
+			if (!click.link.empty() && !click.right)
+			{
+				if (std::getenv("OC4_PLAY_LOG"))
+					std::printf("  link clicked: %s\n", click.link.c_str());
+				try
+				{
+					py::module_::import("CvScreensInterface").attr("linkToPedia")(py::make_tuple(click.link));
+				}
+				catch (py::error_already_set& e)
+				{
+					printPythonError(e);
+				}
+			}
+			else if (click.item < 0)
 			{
 				// (a click on none of the widgets closes an open pull down's list, ends typing)
 				try

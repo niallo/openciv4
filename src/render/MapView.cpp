@@ -900,7 +900,7 @@ float4 PSWater(WaterOut i) : SV_Target
 		};
 		std::unordered_map<std::string, WaterAlpha> waterAlpha; // by texture
 		std::map<std::string, std::shared_ptr<const nif::File>> kfCache;
-		std::vector<Instance> features, decor, cities, units;
+		std::vector<Instance> features, rivers, decor, cities, units;
 		std::vector<std::pair<Vec3, float>> layoutCuts; // laid-out pieces' clearings: where, radius (world units)
 		// Each city's pieces by its plot, kept while what it shows stays the same (cleared with the terrain or the art).
 		struct CityLayout
@@ -2359,7 +2359,8 @@ float4 PSWater(WaterOut i) : SV_Target
 				data[i * 4 + 1] = overlay;
 				data[i * 4 + 2] = uint16_t(p.owner + 1);
 				const uint16_t decal = p.feature >= 0 && size_t(p.feature) < featureDecal.size() ? featureDecal[size_t(p.feature)] : 0;
-				data[i * 4 + 3] = uint16_t((p.water ? 1 : 0) | (p.riverSouth || p.riverEast ? 2 : 0) | (p.revealed ? 4 : 0) | (p.visible ? 8 : 0) |
+				const bool visible = p.visible || (bareMap && p.revealed);
+				data[i * 4 + 3] = uint16_t((p.water ? 1 : 0) | (p.riverSouth || p.riverEast ? 2 : 0) | (p.revealed ? 4 : 0) | (visible ? 8 : 0) |
 					(p.riverSouth ? 16 : 0) | (p.riverEast ? 32 : 0) | decal << 8);
 			}
 			if (!plotTex || plotTex->width != uint32_t(W) || plotTex->height != uint32_t(H))
@@ -2463,10 +2464,13 @@ float4 PSWater(WaterOut i) : SV_Target
 				{
 					// (the plots round the corner clockwise from the north-west: plot (cx, cy) is its north-east)
 					const int quad[4] = { plotIndex(cx - 1, cy), plotIndex(cx, cy), plotIndex(cx, cy - 1), plotIndex(cx - 1, cy - 1) };
-					int riverSlice = -1, turn = 0;
+					int riverSlice = -1, turn = int(tileHash(cx, cy, 17) & 3u);
 					const auto river = cornerRiver.size() == size_t(CW) * CH ? cornerRiver[size_t(cy) * CW + cx] : std::pair<int16_t, int16_t>{ -1, 0 };
 					if (river.first >= 0 && size_t(river.first) < riverBorderSlice.size() && riverBorderSlice[size_t(river.first)] >= 0)
 						riverSlice = riverBorderSlice[size_t(river.first)], turn = ((river.second / 90) % 4 + 4) % 4;
+					// Retail CvCultureBorderSystem::update uses NoRiverCurvedBorder.dds only when
+					// every plot around the corner is water; coastline corners use NoRiverBorder.dds.
+					const bool allWater = std::ranges::all_of(quad, [&](int q) { return q < 0 || water[size_t(q)]; });
 					uint8_t* out = data.data() + (size_t(cy) * CW + cx) * 16;
 					int slot = 0, slice = 0;
 					const auto put = [&](int16_t owner, int mask) {
@@ -2480,11 +2484,7 @@ float4 PSWater(WaterOut i) : SV_Target
 						const int16_t owner = quad[k] >= 0 ? owners[size_t(quad[k])] : int16_t(-1);
 						if (owner < 0 || std::ranges::any_of(quad, quad + k, [&](int q) { return q >= 0 && owners[size_t(q)] == owner; }))
 							continue;
-						// (the curved tiles where the owner's ground at the corner is water: in the
-						// original a corner of land by the sea is notched as inland, one over the sea
-						// is round)
-						slice = riverSlice >= 0 ? riverSlice
-							: std::ranges::any_of(quad, [&](int q) { return q >= 0 && owners[size_t(q)] == owner && water[size_t(q)]; }) ? 1 : 0;
+						slice = riverSlice >= 0 ? riverSlice : allWater ? 1 : 0;
 						// (unturned, the tile's quadrant j is the world's j + turn)
 						int mask = 0;
 						for (int j = 0; j < 4; ++j)
@@ -2952,7 +2952,7 @@ float4 PSWater(WaterOut i) : SV_Target
 
 		// A piece laid on the terrain (roads, rivers): heights over it, a little above it
 		// against z-fighting; turned clockwise.
-		void addOnGround(const std::string& nif, Vec3 at, int degrees, float lift, bool route = false)
+		void addOnGround(const std::string& nif, Vec3 at, int degrees, float lift, bool route = false, std::vector<Instance>* target = nullptr)
 		{
 			LoadedModel* lm = model(nif, {});
 			if (!lm)
@@ -2968,7 +2968,7 @@ float4 PSWater(WaterOut i) : SV_Target
 			inst.onGround = true;
 			inst.route = route;
 			inst.laid = true;
-			decor.push_back(std::move(inst));
+			(target ? *target : decor).push_back(std::move(inst));
 		}
 
 		// Rivers run along plot edges: at every plot corner the piece for the edges from it
@@ -3033,7 +3033,7 @@ float4 PSWater(WaterOut i) : SV_Target
 					if (fits.empty())
 						continue;
 					const auto& [r, degrees] = fits[hash(cx, cy, 31) % fits.size()];
-					addOnGround(r->nif, { float(cx) * S(), float(cy) * S(), 0 }, degrees, 0.8f);
+					addOnGround(r->nif, { float(cx) * S(), float(cy) * S(), 0 }, degrees, 0.8f, false, &rivers);
 					pieces[size_t(cy) * cornersX + cx] = { int16_t(r - map.rivers.data()), int16_t(degrees) };
 				}
 			if (pieces != cornerRiver)
@@ -3128,6 +3128,7 @@ float4 PSWater(WaterOut i) : SV_Target
 
 		void buildDecor()
 		{
+			rivers.clear();
 			decor.clear();
 			layoutCuts.clear();
 			addRivers();
@@ -3217,8 +3218,9 @@ float4 PSWater(WaterOut i) : SV_Target
 				const Vec3 middle{ (float(c.x) + 0.5f) * S(), (float(c.y) + 0.5f) * S(), 0 };
 				cuts[plotKey(middle.x, middle.y)].push_back({ middle, map.cityTreeCut * S() / 2 });
 			}
-			for (const Instance& d : decor)
-			{
+			for (const auto* list : { &rivers, &decor })
+				for (const Instance& d : *list)
+				{
 				if (!d.model->treeCuts.empty())
 				{
 					// (a model in one of its states: the nodes where the state puts them. Dye.nif's
@@ -4805,6 +4807,7 @@ float4 PSWater(WaterOut i) : SV_Target
 		}
 
 		bool fog = false;
+		bool bareMap = false;
 
 		// A fighting figure at its battle's time: the clip it plays and where in it (none: as
 		// usual), whether it is gone (it died and faded), how far the attacker has stepped up.
@@ -5939,7 +5942,7 @@ float4 PSWater(WaterOut i) : SV_Target
 		m->updateMinimap();
 		m->hasMap = true;
 		// The plot each piece stands on, for the fog of war (a corner piece: the plot north-east of it).
-		for (auto* list : { &m->features, &m->decor, &m->cities })
+		for (auto* list : { &m->features, &m->rivers, &m->decor, &m->cities })
 			for (auto& inst : *list)
 				if (inst.plot < 0)
 					if (const auto p = plotAt(inst.center))
@@ -6065,6 +6068,11 @@ float4 PSWater(WaterOut i) : SV_Target
 			m->fog = options.fog;
 			m->updateMinimap();
 		}
+		if (!inset && m->bareMap != options.bareMap)
+		{
+			m->bareMap = options.bareMap;
+			m->updatePlots();
+		}
 		Frustum frustum(m->renderer.viewProjection());
 		frustum.all = m->renderer.globe();
 		if (!inset)
@@ -6077,12 +6085,12 @@ float4 PSWater(WaterOut i) : SV_Target
 			m->map.wrapY);
 		// The culture borders over the ground and what is laid on it (the original: their line over
 		// a river's water along its bank), under what stands on it (the soft dirt under resources
-		// and improvements blends over the border as over the ground).
+		// and improvements blends over the border as over the ground). Rivers are terrain hydrology
+		// and stay drawn even when improvements/decor are hidden.
+		m->drawInstances(m->rivers, frustum, false, 1);
 		if (options.improvements)
-		{
 			m->drawInstances(m->decor, frustum, false, 1);
-			m->renderer.drawGroundBlended();
-		}
+		m->renderer.drawGroundBlended();
 		const bool borders = inset || m->skyShown() <= 0; // (none in the world view)
 		if (borders)
 			m->drawBorders(frustum, options, 1);

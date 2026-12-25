@@ -185,12 +185,21 @@ del _oc4_text_open
 		return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
 	}
 
-	void* PythonHost::releaseInterpreter() { return Py_IsInitialized() ? PyEval_SaveThread() : nullptr; }
+	void* PythonHost::releaseInterpreter()
+	{
+		if (!Py_IsInitialized())
+			return nullptr;
+		s_interpreterReleased.store(true, std::memory_order_release);
+		return PyEval_SaveThread();
+	}
 
 	void PythonHost::takeInterpreter(void* state)
 	{
 		if (state)
+		{
 			PyEval_RestoreThread(static_cast<PyThreadState*>(state));
+			s_interpreterReleased.store(false, std::memory_order_release);
+		}
 	}
 
 	int PythonHost::enterThread() { return Py_IsInitialized() ? int(PyGILState_Ensure()) + 1 : 0; }

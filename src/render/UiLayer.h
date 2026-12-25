@@ -34,6 +34,10 @@ namespace oc4::render
 
 		// The interactive item under the mouse, -1 none.
 		int hit(int x, int y) const;
+		// The GTML <link=...> target under the mouse, if any (populated during draw).
+		std::optional<std::string> linkAt(int x, int y) const;
+		// Registers hit-testable <link=...> spans for an item (used by draw and tests).
+		void registerLinks(int item, const std::vector<Overlay::LinkSpan>& spans);
 		// Whether the mouse is on something of the screens (a click there is theirs, not the map's).
 		bool solid(int x, int y) const;
 		// The same, the main interface left out: a screen of its own (the original's popups leave
@@ -165,6 +169,16 @@ namespace oc4::render
 		std::optional<NavRect> m_keyWithin; // (the keys choose only in there, and from the main interface too)
 		Item m_keyItem;          // (to find it again when the items are made again)
 		Item m_pressedItem;          // (to find it again when the items are made again)
+		struct LinkHit
+		{
+			int item = -1;
+			std::string target;
+			float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+		};
+		const LinkHit* linkHitAt(int x, int y) const;
+		std::vector<LinkHit> m_links;
+		std::string m_pressedLink;
+		int m_pressedLinkItem = -1;
 		int m_mouseX = -1, m_mouseY = -1;
 		bool m_pressedRight = false;
 		std::wstring m_help;

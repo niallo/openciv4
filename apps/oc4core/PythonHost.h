@@ -9,6 +9,7 @@
 
 #include "core/AssetResolver.h"
 
+#include <atomic>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -42,6 +43,7 @@ namespace oc4::host
 		// (its state, to take it back with), the other one enters and leaves it around its work.
 		static void* releaseInterpreter();
 		static void takeInterpreter(void* state);
+		static bool interpreterHeldOnMainThread() { return !s_interpreterReleased.load(std::memory_order_acquire); }
 		static int enterThread();
 		static void leaveThread(int entered);
 
@@ -90,5 +92,6 @@ namespace oc4::host
 		std::string m_home, m_executable;
 		bool m_started = false;
 		static inline bool s_usingDefaultImpl = false;
+		static inline std::atomic<bool> s_interpreterReleased{ false };
 	};
 }

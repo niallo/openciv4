@@ -3628,9 +3628,12 @@ namespace oc4::render
 		if (layers.grid != m->layersApplied.grid)
 			m->view->options.grid = layers.grid;
 		if (layers.bare != m->layersApplied.bare)
+		{
 			// (what goes, seen in the original on Windows: the units, the cities' bars and the icons over the
 			// map; the rivers, roads, cities and improvements stay: testgames/shots/pn50-feedback2/k0, k1)
 			m->view->options.units = m->view->options.banners = !layers.bare;
+			m->view->options.bareMap = layers.bare;
+		}
 		m->layersApplied = layers;
 	}
 

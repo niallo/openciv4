@@ -100,6 +100,7 @@ namespace oc4::render
 	void UiLayer::set(std::vector<MapWindow::UiItem> items)
 	{
 		m_items = std::move(items);
+		m_links.clear();
 		if (!m_fontsRead && m_theme.loaded())
 		{
 			m_fontsRead = true;
@@ -303,6 +304,55 @@ namespace oc4::render
 		return -1;
 	}
 
+	void UiLayer::registerLinks(int item, const std::vector<Overlay::LinkSpan>& spans)
+	{
+		const Item* owner = (item >= 0 && size_t(item) < m_items.size()) ? &m_items[size_t(item)] : nullptr;
+		for (const Overlay::LinkSpan& span : spans)
+		{
+			if (span.target.empty())
+				continue;
+			float lx0 = span.x0, ly0 = span.y0, lx1 = span.x1, ly1 = span.y1;
+			if (owner && owner->clipped)
+			{
+				lx0 = std::max(lx0, owner->clip[0]);
+				ly0 = std::max(ly0, owner->clip[1]);
+				lx1 = std::min(lx1, owner->clip[2]);
+				ly1 = std::min(ly1, owner->clip[3]);
+			}
+			if (lx1 > lx0 && ly1 > ly0)
+				m_links.push_back({ item, span.target, lx0, ly0, lx1, ly1 });
+		}
+	}
+
+	const UiLayer::LinkHit* UiLayer::linkHitAt(int x, int y) const
+	{
+		const float fx = float(x), fy = float(y);
+		for (size_t i = m_links.size(); i-- > 0;)
+		{
+			const LinkHit& lh = m_links[i];
+			if (fx < lh.x0 || fx >= lh.x1 || fy < lh.y0 || fy >= lh.y1)
+				continue;
+			bool blocked = false;
+			if (lh.item >= 0)
+				for (size_t j = size_t(lh.item) + 1; j < m_items.size(); ++j)
+					if (m_items[j].blocks && inside(m_items[j], x, y))
+					{
+						blocked = true;
+						break;
+					}
+			if (!blocked)
+				return &lh;
+		}
+		return nullptr;
+	}
+
+	std::optional<std::string> UiLayer::linkAt(int x, int y) const
+	{
+		if (const LinkHit* lh = linkHitAt(x, y))
+			return lh->target;
+		return std::nullopt;
+	}
+
 	bool UiLayer::onMainMinimap(int x, int y) const
 	{
 		for (size_t i = m_items.size(); i-- > 0;)
@@ -320,6 +370,9 @@ namespace oc4::render
 
 	bool UiLayer::solid(int x, int y, bool mainInterface) const
 	{
+		if (const LinkHit* lh = linkHitAt(x, y))
+			if (mainInterface || lh->item < 0 || size_t(lh->item) >= m_items.size() || !m_items[size_t(lh->item)].mainInterface)
+				return true;
 		for (const Item& it : m_items)
 		{
 			if (!inside(it, x, y) || (!mainInterface && it.mainInterface))
@@ -526,11 +579,26 @@ namespace oc4::render
 		m_pressedRight = right;
 		if (m_pressed >= 0)
 			m_pressedItem = m_items[size_t(m_pressed)];
+		if (const LinkHit* lh = linkHitAt(x, y))
+		{
+			m_pressedLink = lh->target;
+			m_pressedLinkItem = lh->item;
+		}
+		else
+		{
+			m_pressedLink.clear();
+			m_pressedLinkItem = -1;
+		}
 	}
 
 	std::optional<MapWindow::UiClick> UiLayer::release(int x, int y, bool shift, bool ctrl, bool alt)
 	{
 		const int pressed = std::exchange(m_pressed, -1);
+		const std::string pressedLink = std::exchange(m_pressedLink, {});
+		const int pressedLinkItem = std::exchange(m_pressedLinkItem, -1);
+		if (!pressedLink.empty())
+			if (const LinkHit* lh = linkHitAt(x, y); lh && lh->target == pressedLink)
+				return MapWindow::UiClick{ .item = pressedLinkItem, .right = m_pressedRight, .shift = shift, .ctrl = ctrl, .alt = alt, .link = pressedLink };
 		if (pressed < 0 && hit(x, y) < 0)
 			return MapWindow::UiClick{ -1, m_pressedRight, shift, ctrl, alt }; // (on no widget: an open list closes)
 		if (pressed < 0 || hit(x, y) != pressed || !m_items[size_t(pressed)].enabled)
@@ -683,6 +751,10 @@ namespace oc4::render
 	void UiLayer::draw(Overlay& o, const std::function<void(float, float, float, float, bool)>& minimap, double clock,
 		const std::function<bool(const Item&)>& leaderhead, const std::function<void()>& underScreens)
 	{
+		m_links.clear();
+		const Color linkRollover = m_theme.loaded()
+			? m_theme.colour("SF_CtrlTheme_Civ4_Control_Color_Link_Rollover", Color{ 1.0f, 211.0f / 255.0f, 126.0f / 255.0f })
+			: Color{ 1.0f, 211.0f / 255.0f, 126.0f / 255.0f };
 		const float sw = o.screenWidth(), sh = o.screenHeight();
 		bool screensReached = false;
 		const Item* map = nullptr;
@@ -712,14 +784,28 @@ namespace oc4::render
 				return false;
 			};
 			// (a text's box is on the side of its anchor that its justification says)
+			const auto recordLinks = [&](const std::vector<Overlay::LinkSpan>& spans) {
+				if (spans.empty())
+					return;
+				registerLinks(int(i), spans);
+				if (m_mouseX >= 0 && m_mouseY >= 0)
+				{
+					const float mx = float(m_mouseX), my = float(m_mouseY);
+					for (const Overlay::LinkSpan& sp : spans)
+						if (mx >= sp.x0 && mx < sp.x1 && my >= sp.y0 && my < sp.y1)
+							o.line(sp.x0, sp.y1 - 1.5f, sp.x1, sp.y1 - 1.5f, linkRollover, alpha, 1.0f);
+				}
+			};
 			const auto label = [&](float y, float size, bool bold, Color c) {
 				const std::wstring text = widen(it.text);
+				std::vector<Overlay::LinkSpan> spans;
 				if (it.flags & 4)
-					o.richText(text, (x0 + x1) / 2, y, size, bold, c, alpha, Overlay::Align::Center);
+					o.richText(text, (x0 + x1) / 2, y, size, bold, c, alpha, Overlay::Align::Center, true, &spans);
 				else if (it.flags & 2)
-					o.richText(text, x1, y, size, bold, c, alpha, Overlay::Align::Right);
+					o.richText(text, x1, y, size, bold, c, alpha, Overlay::Align::Right, true, &spans);
 				else
-					o.richText(text, x0, y, size, bold, c, alpha);
+					o.richText(text, x0, y, size, bold, c, alpha, Overlay::Align::Left, true, &spans);
+				recordLinks(spans);
 			};
 			// (a skin of the theme by its style and property, "@style|property": the engine's own
 			// controls the scripts do not draw, as the WorldBuilder's tool window and its tabs; with a
@@ -1013,11 +1099,15 @@ namespace oc4::render
 						std::clamp((endTurnBeat(clock) - 0.25f) / 0.75f, 0.0f, 1.0f), Overlay::Align::Center);
 				break;
 			case Kind::Multiline:
+			{
 				// (the theme's static edit: no shadow under its text, seen in Wine)
 				o.setShadow({ 0, 0, 0 }, 0);
-				o.richBlock(widen(it.text), x0, y0, std::max(20.0f, w), fontSize(it.font), fontBold(it.font), kText, alpha);
+				std::vector<Overlay::LinkSpan> spans;
+				o.richBlock(widen(it.text), x0, y0, std::max(20.0f, w), fontSize(it.font), fontBold(it.font), kText, alpha, &spans);
 				o.resetShadow();
+				recordLinks(spans);
 				break;
+			}
 			case Kind::Bar:
 			{
 				// A stacked bar's part: the theme's track under the first, each part's fill (the theme's,
@@ -1149,8 +1239,10 @@ namespace oc4::render
 				const std::wstring text = fitWithDots(o, widen(it.text), (right || centre ? x1 - x0 - left : x1 - tx) - rightRoom, size, L"...");
 				const float above = t ? t->content[1] : 0, below = t ? t->content[3] : 0;
 				const float ty = y0 + above + (h - above - below - o.richHeight(text, 4096, size, false)) / 2;
+				std::vector<Overlay::LinkSpan> spans;
 				o.richText(text, right ? x1 - rightRoom : centre ? (x0 + x1) / 2 : tx, ty, size, false, kText, alpha,
-					right ? Overlay::Align::Right : centre ? Overlay::Align::Center : Overlay::Align::Left);
+					right ? Overlay::Align::Right : centre ? Overlay::Align::Center : Overlay::Align::Left, true, &spans);
+				recordLinks(spans);
 				break;
 			}
 			case Kind::Row:

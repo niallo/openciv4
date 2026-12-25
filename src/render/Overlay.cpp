@@ -11,8 +11,12 @@ namespace oc4::render
 	namespace
 	{
 		constexpr int kAtlasSize = 2048;
-		// (D2D's grayscale text contrast: the coverage of thin stems raised)
+		// Raise thin-stem coverage to match Windows DirectWrite/GDI glyph weight under FreeType.
+#ifdef _WIN32
 		constexpr float kTextContrast = 1.0f;
+#else
+		constexpr float kTextContrast = 1.85f;
+#endif
 
 		int32_t pixel(float v) { return int32_t(std::floor(v + 0.5f)); }
 
@@ -60,7 +64,7 @@ namespace oc4::render
 
 		// The characters of marked up text and the runs of their styles.
 		std::wstring parseMarkup(std::wstring_view s, float size, bool bold, const std::array<float, 5>& sizes, std::vector<TextSpan>& spans,
-			std::vector<TextInline>& inlines, std::vector<std::string>& art, ButtonArt* pictures)
+			std::vector<TextInline>& inlines, std::vector<std::string>& art, ButtonArt* pictures, std::vector<Overlay::ParsedLink>* links = nullptr)
 		{
 			// The styles as the original's markup has them, tried in Wine on labels, texts, tables, list
 			// boxes and multiline texts: they do not nest. </font> goes back to the interface's normal
@@ -78,6 +82,7 @@ namespace oc4::render
 				font = Look{ size, bold, false, false };
 			bool b = false, i_ = false, u = false, link = false;
 			uint32_t colour = 0; // 0: the text's own
+			std::vector<std::pair<size_t, std::string>> openLinks;
 			const auto look = [&] {
 				Look l = font ? *font : Look{ sizes[3], b && !i_, false, false };
 				l.underline = u || link;
@@ -146,10 +151,31 @@ namespace oc4::render
 								name += c < 128 ? char(c) : '?';
 							const Look l = look();
 							float h = l.size * 1.25f, w = h;
-							if (const size_t at = tag.find(L"size="); at != std::wstring_view::npos)
-								w = h = std::max(float(std::wcstol(lowered.c_str() + at + 5, nullptr, 10)) * l.size / 12, 4.0f);
+							const size_t sizeAt = tag.find(L"size=");
+							if (sizeAt != std::wstring_view::npos)
+							{
+								const wchar_t* p = lowered.c_str() + sizeAt + 5;
+								if (*p == L'(')
+									++p;
+								wchar_t* next = nullptr;
+								const long sw = std::wcstol(p, &next, 10);
+								if (next > p)
+								{
+									long sh = sw;
+									if (*next == L',')
+									{
+										wchar_t* next2 = nullptr;
+										const long v2 = std::wcstol(next + 1, &next2, 10);
+										if (next2 > next + 1)
+											sh = v2;
+									}
+									const float scale = l.size / 12.0f;
+									w = std::max(float(sw) * scale, 1.0f);
+									h = std::max(float(sh) * scale, 1.0f);
+								}
+							}
 							float rise = 0.82f;
-							if (name.starts_with("font:") && tag.find(L"size=") == std::wstring_view::npos)
+							if (name.starts_with("font:") && sizeAt == std::wstring_view::npos)
 							{
 								// The font's cell as it is in its picture, not stretched to the text: in text
 								// of size 2 or less GameFont_75.tga's (16 high), in larger GameFont.tga's (20),
@@ -164,6 +190,16 @@ namespace oc4::render
 									w = h * float(cell->width) / float(cell->height);
 								w += 1; // (and one to the next letter)
 							}
+							else if (sizeAt == std::wstring_view::npos)
+							{
+								if (const ButtonArt::Icon* ic = pictures ? pictures->icon(name) : nullptr; ic && ic->width > 0 && ic->height > 0)
+								{
+									// Retail GTML: <img=...> without size= uses native pixel dimensions
+									// (e.g. BULL ACO 1x9..10x9 combat odds bar pieces).
+									w = float(ic->width);
+									h = float(ic->height);
+								}
+							}
 							spans.push_back({ out.size(), 1, TextStyle{ l.size, l.bold, l.italic, l.underline, 0 } });
 							inlines.push_back({ out.size(), w, h, rise });
 							art.push_back(std::move(name));
@@ -175,8 +211,44 @@ namespace oc4::render
 							; // (an inline picture ends)
 						else if (tag == L"/color")
 							colour = 0;
-						else if (tag.starts_with(L"link=") || tag == L"/link")
-							link = tag != L"/link";
+						else if (tag == L"/link")
+						{
+							if (!openLinks.empty())
+							{
+								auto [start, target] = std::move(openLinks.back());
+								openLinks.pop_back();
+								if (links && out.size() > start && !target.empty())
+								{
+									std::string lowerTarget = target;
+									for (char& ch : lowerTarget)
+										ch = char(std::tolower(static_cast<unsigned char>(ch)));
+									if (lowerTarget == "literal")
+									{
+										target.clear();
+										for (size_t k = start; k < out.size(); ++k)
+											if (out[k] < 128)
+												target += char(out[k]);
+									}
+									if (!target.empty())
+										links->push_back({ std::move(target), start, out.size() - start });
+								}
+							}
+							link = !openLinks.empty();
+						}
+						else if (tag.starts_with(L"link="))
+						{
+							// Preserve original case of link target (strip optional quotes).
+							std::wstring_view rawTarget = s.substr(i + 6, close - (i + 6));
+							if (rawTarget.size() >= 2 && ((rawTarget.front() == L'\'' && rawTarget.back() == L'\'') ||
+															 (rawTarget.front() == L'"' && rawTarget.back() == L'"')))
+								rawTarget = rawTarget.substr(1, rawTarget.size() - 2);
+							std::string target;
+							target.reserve(rawTarget.size());
+							for (const wchar_t c : rawTarget)
+								target += c < 128 ? char(c) : '?';
+							openLinks.push_back({ out.size(), std::move(target) });
+							link = true;
+						}
 						else if (!tag.starts_with(L"shadow") && !tag.starts_with(L"/shadow") && !tag.starts_with(L"outline") &&
 							!tag.starts_with(L"/outline"))
 							known = false;
@@ -204,8 +276,26 @@ namespace oc4::render
 				out += ch;
 				++spans.back().length;
 			}
+			while (!openLinks.empty())
+			{
+				auto [start, target] = std::move(openLinks.back());
+				openLinks.pop_back();
+				if (links && out.size() > start && !target.empty())
+					links->push_back({ std::move(target), start, out.size() - start });
+			}
 			return out;
 		}
+	}
+
+	std::vector<Overlay::ParsedLink> Overlay::parseMarkupLinks(std::wstring_view markup)
+	{
+		std::vector<TextSpan> spans;
+		std::vector<TextInline> inlines;
+		std::vector<std::string> art;
+		std::vector<ParsedLink> links;
+		const std::array<float, 5> defaultSizes{ 10, 12, 14, 16, 22 };
+		parseMarkup(markup, 14.0f, false, defaultSizes, spans, inlines, art, nullptr, &links);
+		return links;
 	}
 
 	bool Overlay::begin()
@@ -619,8 +709,54 @@ namespace oc4::render
 			std::vector<TextSpan> spans;
 			if (markup)
 			{
-				const std::wstring plain = parseMarkup(text, size, bold, m_sizes, spans, l.inlines, l.art, m_art);
+				std::vector<ParsedLink> parsedLinks;
+				const std::wstring plain = parseMarkup(text, size, bold, m_sizes, spans, l.inlines, l.art, m_art, &parsedLinks);
 				l.laid = layOut(m_fonts, m_family, plain, spans, l.inlines, maxWidth);
+				if (!parsedLinks.empty() && !plain.empty())
+				{
+					// Probe layout with each link span underlined and tagged by 1-based index in rgba
+					// to obtain exact wrapped per-line hit rectangles without modifying TextLayout.
+					std::vector<uint32_t> linkIndex(plain.size(), 0);
+					for (size_t k = 0; k < parsedLinks.size(); ++k)
+					{
+						const size_t end = std::min(plain.size(), parsedLinks[k].start + parsedLinks[k].length);
+						for (size_t pos = parsedLinks[k].start; pos < end; ++pos)
+							linkIndex[pos] = uint32_t(k + 1);
+					}
+					std::vector<TextSpan> probeSpans;
+					for (const TextSpan& sp : spans)
+					{
+						const size_t spEnd = std::min(plain.size(), sp.start + sp.length);
+						size_t pos = sp.start;
+						while (pos < spEnd)
+						{
+							const uint32_t tagId = linkIndex[pos];
+							size_t next = pos + 1;
+							while (next < spEnd && linkIndex[next] == tagId)
+								++next;
+							TextStyle st = sp.style;
+							st.underline = tagId != 0;
+							st.rgba = tagId;
+							probeSpans.push_back({ pos, next - pos, st });
+							pos = next;
+						}
+					}
+					const LaidText probe = layOut(m_fonts, m_family, plain, probeSpans, l.inlines, maxWidth);
+					for (const LaidText::Underline& u : probe.underlines)
+					{
+						if (u.rgba == 0 || u.rgba > parsedLinks.size())
+							continue;
+						const ParsedLink& pl = parsedLinks[u.rgba - 1];
+						float lineSize = size;
+						for (const TextSpan& sp : spans)
+							if (pl.start >= sp.start && pl.start < sp.start + sp.length)
+							{
+								lineSize = sp.style.size;
+								break;
+							}
+						l.links.push_back({ pl.target, u.x0, std::max(0.0f, u.y - lineSize), u.x1, u.y + u.thickness + 2.0f });
+					}
+				}
 			}
 			else
 			{
@@ -669,7 +805,10 @@ namespace oc4::render
 	void Overlay::drawLayout(const Layout& l, float x, float y, Color color, float alpha, bool shadow)
 	{
 		if (shadow)
-			drawGlyphs(l, x + 1, y + 1, m_shadow, alpha * m_shadowAlpha, false);
+		{
+			const float off = m_scale > 1.25f ? 0.75f : 1.0f;
+			drawGlyphs(l, x + off, y + off, m_shadow, alpha * m_shadowAlpha, false);
+		}
 		drawGlyphs(l, x, y, color, alpha, true);
 		m_inlineAlpha = alpha;
 		for (const LaidText::Picture& p : l.laid.pictures)
@@ -706,7 +845,8 @@ namespace oc4::render
 		return text.empty() ? 0 : layout(text, size, bold, std::max(maxWidth, 1.0f), false)->laid.height;
 	}
 
-	float Overlay::richText(std::wstring_view markup, float x, float y, float size, bool bold, Color color, float alpha, Align align, bool shadow)
+	float Overlay::richText(std::wstring_view markup, float x, float y, float size, bool bold, Color color, float alpha, Align align, bool shadow,
+		std::vector<LinkSpan>* outLinks)
 	{
 		if (!m_drawing || markup.empty())
 			return 0;
@@ -717,17 +857,24 @@ namespace oc4::render
 		else if (align == Align::Right)
 			x -= w;
 		drawLayout(*l, x, y, color, alpha, shadow);
+		if (outLinks)
+			for (const LinkSpan& s : l->links)
+				outLinks->push_back({ s.target, x + s.x0, y + s.y0, x + s.x1, y + s.y1 });
 		return w;
 	}
 
 	float Overlay::richWidth(std::wstring_view markup, float size, bool bold) { return markup.empty() ? 0 : layout(markup, size, bold, 4096, true)->laid.width; }
 
-	float Overlay::richBlock(std::wstring_view markup, float x, float y, float maxWidth, float size, bool bold, Color color, float alpha)
+	float Overlay::richBlock(std::wstring_view markup, float x, float y, float maxWidth, float size, bool bold, Color color, float alpha,
+		std::vector<LinkSpan>* outLinks)
 	{
 		if (!m_drawing || markup.empty())
 			return 0;
 		const Layout* l = layout(markup, size, bold, std::max(maxWidth, 1.0f), true);
 		drawLayout(*l, x, y, color, alpha, true);
+		if (outLinks)
+			for (const LinkSpan& s : l->links)
+				outLinks->push_back({ s.target, x + s.x0, y + s.y0, x + s.x1, y + s.y1 });
 		return l->laid.height;
 	}
 

@@ -34,6 +34,23 @@ namespace oc4::render
 			Left, Center, Right
 		};
 
+		// A clickable <link=target>...</link> hit box in interface coordinates (returned by richText/richBlock).
+		struct LinkSpan
+		{
+			std::string target;
+			float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+		};
+
+		// A parsed <link=target>...</link> range in stripped plain-text character coordinates.
+		struct ParsedLink
+		{
+			std::string target;
+			size_t start = 0, length = 0;
+		};
+
+		// Extracts <link=target>...</link> spans from GTML markup.
+		static std::vector<ParsedLink> parseMarkupLinks(std::wstring_view markup);
+
 		explicit Overlay(Renderer& renderer) : m_renderer(renderer) {}
 
 		// Between Renderer::endFrame and present (or readback).
@@ -81,14 +98,22 @@ namespace oc4::render
 		// </font>, <color=r,g,b,a> and </color>, <b>, <i>, <u>, <link=...> (a link's colour); other
 		// text in angle brackets stays. size and bold are the text's own outside any <font>.
 		float richText(std::wstring_view markup, float x, float y, float size, bool bold, Color color, float alpha = 1, Align align = Align::Left,
-			bool shadow = true);
+			bool shadow = true, std::vector<LinkSpan>* outLinks = nullptr);
 		float richWidth(std::wstring_view markup, float size, bool bold);
 		// Wrapped at maxWidth; returns its height.
-		float richBlock(std::wstring_view markup, float x, float y, float maxWidth, float size, bool bold, Color color, float alpha = 1);
+		float richBlock(std::wstring_view markup, float x, float y, float maxWidth, float size, bool bold, Color color, float alpha = 1,
+			std::vector<LinkSpan>* outLinks = nullptr);
 		float richHeight(std::wstring_view markup, float maxWidth, float size, bool bold);
 		// The pictures inside marked up text (<img=art size=16>, the game font's icons as
 		// <img=font:code>): drawn from the art, none without it.
-		void setArt(ButtonArt* art) { m_art = art; }
+		void setArt(ButtonArt* art)
+		{
+			if (m_art != art)
+			{
+				m_art = art;
+				m_layouts.clear();
+			}
+		}
 		// (an inline picture drawn: by its art, the top left and size of its place)
 		void drawInline(const std::string& art, float x, float y, float width, float height);
 		// The art (a DDS or TGA of its own, as drawInline's) stretched over the rectangle, its
@@ -122,6 +147,7 @@ namespace oc4::render
 			LaidText laid;
 			std::vector<TextInline> inlines;
 			std::vector<std::string> art; // (the pictures' in it)
+			std::vector<LinkSpan> links;  // (<link=...> hit boxes relative to layout origin)
 			uint64_t used = 0;
 		};
 		const Layout* layout(std::wstring_view text, float size, bool bold, float maxWidth, bool markup);

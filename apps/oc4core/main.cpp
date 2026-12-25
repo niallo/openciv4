@@ -1173,6 +1173,7 @@ namespace
 		std::pair<bool, uint64_t> unitPlacesFor{};
 		Clock::time_point unitPlacesAt{};
 		const auto hear = [&](bool busy) {
+			const bool canCallPython = !busy && host::PythonHost::interpreterHeldOnMainThread();
 			const auto look = window.look();
 			ui.cameraPlotX = static_cast<int>(std::floor(look.x)); // (for Home and End with no city selected)
 			ui.cameraPlotY = static_cast<int>(std::floor(look.y));
@@ -1186,7 +1187,7 @@ namespace
 				for (const auto& m : ui.shownMessages())
 					lines.push_back({ host::gameMarkup(m.text.c_str()), { m.color.r, m.color.g, m.color.b } });
 			window.setMessages(std::move(lines));
-			if (!viewports || !busy)
+			if (!viewports || canCallPython)
 			{
 				std::vector<render::MapWindow::MessagePlace> places;
 				if (!utility.diplomacy().active())
@@ -1203,7 +1204,7 @@ namespace
 			// (four times a second: the core looks at every plot for every player)
 			if (const auto layer = std::pair(utility.engine().unitLayer.load(), utility.engine().globeVersion.load()); layer != unitPlacesFor)
 				unitPlacesFor = layer, unitPlacesAt = {};
-			if (!busy && utility.engine().unitLayer && game.getActivePlayer() != NO_PLAYER && Clock::now() - unitPlacesAt > std::chrono::milliseconds(250))
+			if (canCallPython && utility.engine().unitLayer && game.getActivePlayer() != NO_PLAYER && Clock::now() - unitPlacesAt > std::chrono::milliseconds(250))
 			{
 				unitPlacesAt = Clock::now();
 				const CvPlayerAI& us = CvPlayerAI::getPlayerNonInl(game.getActivePlayer());
@@ -1812,7 +1813,7 @@ namespace
 					g_control.notify("phase_changed", "{\"phase\":\"" + host::ControlServer::jsonEscape(cur.phase) + "\",\"turn\":" + std::to_string(cur.turn) +
 						",\"state_version\":\"" + host::ControlServer::jsonEscape(cur.stateVersion()) + "\"}");
 				}
-				if (g_control.drain(dispatchMcpRpc, 8) > 0)
+				if (host::PythonHost::interpreterHeldOnMainThread() && g_control.drain(dispatchMcpRpc, 8) > 0)
 					captured = {};
 				if (leave)
 					break;

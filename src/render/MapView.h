@@ -34,6 +34,9 @@ namespace oc4::render
 			// A city's screen is up: as the original, no units (nor their flags and health) and no
 			// city bars on the map; the cities, signs and plots stay.
 			bool cityScreen = false;
+			// Bare map mode (Ctrl+B): as the original (CvPlot::updateFog), lightens fog on all
+			// revealed plots while units, flags and city bars are hidden; rivers and terrain stay.
+			bool bareMap = false;
 			bool globeBuildings = true; // the cities' models in the globe view (Globe View Buildings Disabled: none)
 			// The camera is in close over a battle (Combat Zoom): as the original, no unit's flag nor
 			// health bar anywhere on the map until it backs out (seen in Wine; without Combat Zoom

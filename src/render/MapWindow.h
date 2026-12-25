@@ -437,6 +437,7 @@ namespace oc4::render
 			// a page (+-2, its shaft).
 			float barTo = -1;
 			int barStep = 0;
+			std::string link; // non-empty when a GTML <link=...> span was clicked
 		};
 		std::vector<UiClick> takeUiClicks();
 		// A folder chosen by the player in the system's folder dialog (from `start`), once

@@ -448,6 +448,7 @@ namespace oc4::host
 		struct Session
 		{
 			std::function<void(SaveGameTypes)> save;
+			std::function<std::string(const std::string&)> saveTo;
 			std::function<void()> quickSave, quickLoad, load, quit;
 		} session;
 		void SaveGame(SaveGameTypes eSaveGame) override

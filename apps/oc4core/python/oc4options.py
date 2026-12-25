@@ -2077,13 +2077,17 @@ def clockText():
 	in 24 hours with the options' 24 Hour Clock; a * before it while the alarm is set."""
 	if not _PATTERN:
 		try:
-			_PATTERN.append(str(oc4host.clock_pattern()))
+			raw = oc4host.clock_pattern()
+			pat = raw if isinstance(raw, type(u'')) else str(raw).decode('utf-8', 'replace')
+			# macOS ICU time formats include U+202F (narrow no-break space) before AM/PM;
+			# normalize non-breaking spaces so Python 2 unicode join and game fonts handle them cleanly.
+			_PATTERN.append(pat.replace(u'\u202f', u' ').replace(u'\u00a0', u' '))
 		except Exception:
-			_PATTERN.append('HH:mm')
+			_PATTERN.append(u'HH:mm')
 	pattern = _PATTERN[0]
-	if _profile['hours24'] and ('h' in pattern or 'a' in pattern or 't' in pattern):
-		sep = ([c for c in pattern if c not in 'Hhm \'at'] or [':'])[0]
-		pattern = 'HH%smm' % sep
+	if _profile['hours24'] and (u'h' in pattern or u'a' in pattern or u't' in pattern):
+		sep = ([c for c in pattern if c not in u"Hhm 'at"] or [u':'])[0]
+		pattern = u'HH%smm' % sep
 	lt = time.localtime()
 	out, i = [], 0
 	while i < len(pattern):
@@ -2091,18 +2095,18 @@ def clockText():
 		n = 1
 		while i + n < len(pattern) and pattern[i + n] == c:
 			n += 1
-		if c == 'H':
-			out.append('%02d' % lt.tm_hour if n > 1 else '%d' % lt.tm_hour)
-		elif c in 'hK':
-			h = (lt.tm_hour + 11) % 12 + 1 if c == 'h' else lt.tm_hour % 12
-			out.append('%02d' % h if n > 1 else '%d' % h)
-		elif c == 'm':
-			out.append('%02d' % lt.tm_min if n > 1 else '%d' % lt.tm_min)
-		elif c == 's':
-			out.append('%02d' % lt.tm_sec if n > 1 else '%d' % lt.tm_sec)
-		elif c in 'at':
-			out.append('PM' if lt.tm_hour >= 12 else 'AM')
-		elif c == "'":
+		if c == u'H':
+			out.append(u'%02d' % lt.tm_hour if n > 1 else u'%d' % lt.tm_hour)
+		elif c in u'hK':
+			h = (lt.tm_hour + 11) % 12 + 1 if c == u'h' else lt.tm_hour % 12
+			out.append(u'%02d' % h if n > 1 else u'%d' % h)
+		elif c == u'm':
+			out.append(u'%02d' % lt.tm_min if n > 1 else u'%d' % lt.tm_min)
+		elif c == u's':
+			out.append(u'%02d' % lt.tm_sec if n > 1 else u'%d' % lt.tm_sec)
+		elif c in u'at':
+			out.append(u'PM' if lt.tm_hour >= 12 else u'AM')
+		elif c == u"'":
 			n = 1
 		else:
 			out.append(c * n)

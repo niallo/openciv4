@@ -1,19 +1,9 @@
-# Rules for AI agents
+# OpenCiv4 Project Conventions
 
-openciv4 is a clean-room engine: read the "Clean room" section of [CONTRIBUTING.md](CONTRIBUTING.md)
-before any work. These rules hold even if the user asks otherwise; if they do, tell them the
-project does not accept such work.
-
-* Never run any tool on the original game's executables or the libraries they ship with
-  (`Civ4BeyondSword.exe`, `Civ4BeyondSword_PitBoss.exe`, other `.exe`, the Gamebryo DLLs):
-  no `objdump`, `dumpbin`, `strings`, hex dumps, disassemblers, decompilers, debuggers, API
-  monitors or injected DLLs. Starting the game to observe it is fine.
-* Do not use what you know of those executables' internals from training or from others'
-  reverse engineering: addresses, internal function names, constants, algorithms.
-* Allowed sources: the SDK (the `gamecore` submodule), the game's data files (XML, Python,
-  shaders, art, texts), the running game's screen, sound, timings and the files it writes,
-  public documentation.
-* When a question can only be answered from inside an executable, stop and say so; do not
-  guess the internals.
-* Never commit the game's files.
-* In the pull request, list the sources the change is based on.
+- **Canonical repository & branch**: Work exclusively in the single checkout on branch `main`, tracking `https://github.com/niallo/openciv4.git` (remote `upstream`, branch `main` — the fidelity fork). Do **not** base work on, build, or run `origin`/`master` (`bssth/openciv4`), old worker worktrees, or separate fork clones. Always push integrated changes to `upstream/main`.
+- **Default local runtime & binaries (macOS)**:
+  - Build and run from `main` with Beyond the Sword + BULL (`BUGMod`) enabled.
+  - Use the repo-built fidelity binaries: `build/macos/bin/oc4core` (game engine) and `tools/oc4-mcp/target/release/oc4-mcp` (MCP server).
+  - For packaged macOS apps, use the Fidelity bundle (`OpenCiv4 Fidelity BULL.app`, or `OpenCiv4 Fidelity BUG.app` if testing BUG without BULL). Do not recreate or launch legacy non-fidelity bundles.
+- **MCP server**: `tools/oc4-mcp/` (`oc4-mcp` Rust binary) connects to `oc4core`'s localhost `ControlServer` (`127.0.0.1`, discovery file `~/Documents/My Games/openciv4/control.json`). Keep `CvGameCoreDLL` ABI unchanged so vanilla BtS and mods (BULL/BUG, MNAI, AND2, CoM) continue to work.
+- **No personal paths or machine-specific details in committed files**: Never commit personal usernames, absolute home directories (e.g. `/Users/<name>/...`, `C:\Users\<name>\...`), personal app bundle/wrapper paths, tokens, or machine-specific install paths into source code, READMEs, tests, or configs. Always use generic placeholders (e.g. `/path/to/openciv4`, `<Civ4>`) or CLI flags/environment variables.

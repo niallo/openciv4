@@ -24,6 +24,7 @@
 #include "oc4options_py.h" // kOc4OptionsPy: python/oc4options.py
 #include "oc4wb_py.h"      // kOc4WbPy: python/oc4wb.py
 #include "oc4flyout_py.h"  // kOc4FlyoutPy: python/oc4flyout.py
+#include "oc4mcp_py.h"     // kOc4McpPy: python/oc4mcp.py
 
 namespace py = pybind11;
 
@@ -143,7 +144,7 @@ namespace oc4::host
 		registerScreenFunctions(utility);
 		for (const auto& [source, name] : { std::pair{ kOc4EnginePy, "oc4engine" }, std::pair{ kOc4ScreensPy, "oc4screens" }, std::pair{ kOc4MenuPy, "oc4menu" }, std::pair{ kOc4TurnLogPy, "oc4turnlog" },
 				 std::pair{ kOc4OptionsPy, "oc4options" }, std::pair{ kOc4WbPy, "oc4wb" },
-				 std::pair{ kOc4FlyoutPy, "oc4flyout" } })
+				 std::pair{ kOc4FlyoutPy, "oc4flyout" }, std::pair{ kOc4McpPy, "oc4mcp" } })
 		{
 			const std::string file = std::string(name) + ".py";
 			PyObject* code = Py_CompileString(reinterpret_cast<const char*>(source), file.c_str(), Py_file_input);

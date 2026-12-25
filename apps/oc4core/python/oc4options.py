@@ -2078,7 +2078,12 @@ def clockText():
 	if not _PATTERN:
 		try:
 			raw = oc4host.clock_pattern()
-			pat = raw if isinstance(raw, type(u'')) else str(raw).decode('utf-8', 'replace')
+			if isinstance(raw, type(u'')):
+				pat = raw
+			elif isinstance(raw, bytes):
+				pat = raw.decode('utf-8', 'replace')
+			else:
+				pat = u'%s' % (raw,)
 			# macOS ICU time formats include U+202F (narrow no-break space) before AM/PM;
 			# normalize non-breaking spaces so Python 2 unicode join and game fonts handle them cleanly.
 			_PATTERN.append(pat.replace(u'\u202f', u' ').replace(u'\u00a0', u' '))

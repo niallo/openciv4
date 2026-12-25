@@ -3130,9 +3130,23 @@ namespace
 	void startAgain(const Options& opt, const KnownMod& mod, const std::vector<std::wstring>& then, bool replaceProcess = false)
 	{
 		std::vector<std::wstring> args;
-		for (size_t i = 0; i + 1 < opt.kept.size(); i += 2)
-			if (opt.kept[i] != L"--mod" && opt.kept[i] != L"--python-home")
-				args.insert(args.end(), { opt.kept[i], opt.kept[i + 1] });
+		for (size_t i = 0; i < opt.kept.size();)
+		{
+			if (opt.kept[i] == L"--no-control")
+			{
+				args.push_back(opt.kept[i++]);
+			}
+			else if (i + 1 < opt.kept.size())
+			{
+				if (opt.kept[i] != L"--mod" && opt.kept[i] != L"--python-home")
+					args.insert(args.end(), { opt.kept[i], opt.kept[i + 1] });
+				i += 2;
+			}
+			else
+			{
+				++i;
+			}
+		}
 		if (!mod.mod.empty())
 			args.insert(args.end(), { L"--mod", mod.mod.wstring() });
 		args.insert(args.end(), then.begin(), then.end());
@@ -3574,6 +3588,7 @@ int wmain(int argc, wchar_t** argv)
 			std::vector<std::wstring> then{ headless ? L"--headless-play" : L"--play", L"--load", save.wstring() };
 			if (hostPort > 0)
 				then.insert(then.end(), { L"--host", std::to_wstring(hostPort), L"--humans", std::to_wstring(humans) });
+			g_control.stop();
 			startAgain(opt, *mod, then, replaceProcess);
 			return true;
 		};

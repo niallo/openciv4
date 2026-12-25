@@ -185,6 +185,16 @@ def main():
 		profile.set24Hours(True)
 		check(options.clockText() == u'%02d:%02d' % (lt.tm_hour, lt.tm_min), "24 Hour Clock: %s" % options.clockText())
 
+		# macOS ICU time pattern with U+202F narrow no-break space (both unicode and UTF-8 bytes).
+		for label, pat in (("unicode U+202F", u'h:mm\u202fa'), ("UTF-8 bytes U+202F", b'h:mm\xe2\x80\xafa')):
+			host, options = start(folder, pattern=pat)
+			profile = options._UserProfile()
+			profile.set24Hours(False)
+			lt = time.localtime()
+			want = u'%d:%02d %s' % ((lt.tm_hour + 11) % 12 + 1, lt.tm_min, 'PM' if lt.tm_hour >= 12 else 'AM')
+			check(options.clockText() == want, "clockText %s: got %r want %r" % (label, options.clockText(), want))
+		profile.set24Hours(True)
+
 		# The alarm: one minute ahead, from this minute.
 		cp = sys.modules['CvPythonExtensions']
 		del popups[:]

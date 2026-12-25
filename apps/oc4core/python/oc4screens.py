@@ -2706,13 +2706,13 @@ def typeIntoEdit(text):
 			value += c
 	_set(w, 'text', value)
 	_changed()
-	return ended
 	for f in editTyped:
 		try:
 			f(w)
 		except Exception:
 			import traceback
 			traceback.print_exc()
+	return ended
 
 
 def closeDropdown():

@@ -1,12 +1,16 @@
 use crate::bridge::BridgeClient;
 use crate::catalog::CatalogManager;
-use crate::discovery::RuntimeConfig;
+use crate::discovery::{
+    binary_supports_control_bridge, enclosing_app_bundle, expand_tilde, is_civ4_root,
+    normalize_binary_path, RuntimeConfig,
+};
 use crate::format::{format_turn_brief, slice_setup_catalog};
 use crate::js::{check_mode_allows_orders, run_civ4_eval};
-use crate::store::{write_atomic, LocalStore, TurnReminder};
+use crate::store::{write_atomic, LocalStore, SavedRuntimeConfig, TurnReminder};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -27,7 +31,8 @@ impl AgentMode {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub config: RuntimeConfig,
+    pub config: Arc<StdRwLock<RuntimeConfig>>,
+    pub startup_config: RuntimeConfig,
     pub bridge: BridgeClient,
     pub catalog: CatalogManager,
     pub store: LocalStore,
@@ -36,17 +41,53 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: RuntimeConfig) -> Self {
-        let store = LocalStore::new(config.mcp_dir());
-        let bridge = BridgeClient::new(config.clone());
-        let catalog = CatalogManager::new(config.clone(), store.clone());
-        let initial_mode = if config.read_only_locked {
+    pub fn new(startup_config: RuntimeConfig) -> Self {
+        let store = LocalStore::new(startup_config.mcp_dir());
+        let saved = store.load_runtime_config();
+
+        // Merge saved preferences into startup config for fields not explicitly set via CLI/env
+        let mut effective = startup_config.clone();
+        if effective.oc4core.is_none() {
+            if let Some(ref p) = saved.oc4core {
+                let pb = expand_tilde(Path::new(p));
+                if normalize_binary_path(&pb).is_some() {
+                    effective.oc4core = Some(pb);
+                }
+            }
+        }
+        if effective.civ4.is_none() {
+            if let Some(ref p) = saved.civ4 {
+                let pb = expand_tilde(Path::new(p));
+                if is_civ4_root(&pb) {
+                    effective.civ4 = Some(pb);
+                }
+            }
+        }
+        if effective.default_mod.is_none() {
+            if let Some(ref m) = saved.default_mod {
+                if !m.is_empty() {
+                    effective.default_mod = Some(m.clone());
+                }
+            }
+        }
+        for (k, v) in saved.mod_bins {
+            effective
+                .mod_bins
+                .entry(k)
+                .or_insert_with(|| expand_tilde(Path::new(&v)));
+        }
+
+        let initial_mode = if effective.read_only_locked {
             AgentMode::Advisor
         } else {
             AgentMode::Copilot
         };
+        let shared_cfg = Arc::new(StdRwLock::new(effective));
+        let bridge = BridgeClient::new(shared_cfg.clone());
+        let catalog = CatalogManager::new(shared_cfg.clone(), store.clone());
         let state = Self {
-            config,
+            config: shared_cfg,
+            startup_config,
             bridge,
             catalog,
             store,
@@ -56,55 +97,132 @@ impl AppState {
 
         // Background turn_started pre-fetcher: warms brief_cache in RAM immediately on new turn
         // so voice/advisor calls return in <1 ms without waiting for a frame drain.
-        let bg = state.clone();
-        tokio::spawn(async move {
-            let mut rx = bg.bridge.subscribe();
-            while let Ok(ev) = rx.recv().await {
-                if ev.event == "turn_started" {
-                    let st = bg.bridge.try_status().await;
-                    let mod_folder = st.get("mod").and_then(|v| v.as_str()).unwrap_or("");
-                    if let Ok(raw) = bg
-                        .bridge
-                        .call("game.turn_brief", bg.with_visibility(json!({})))
-                        .await
-                    {
-                        let sv = raw
-                            .get("state_version")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !sv.is_empty() {
-                            let enriched = bg.enrich_turn_brief(raw, mod_folder, None).await;
-                            *bg.brief_cache.write().await = Some((sv, enriched));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let bg = state.clone();
+            tokio::spawn(async move {
+                let mut rx = bg.bridge.subscribe();
+                while let Ok(ev) = rx.recv().await {
+                    if ev.event == "turn_started" {
+                        let st = bg.bridge.try_status().await;
+                        let mod_folder = st.get("mod").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Ok(raw) = bg
+                            .bridge
+                            .call("game.turn_brief", bg.with_visibility(json!({})))
+                            .await
+                        {
+                            let sv = raw
+                                .get("state_version")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !sv.is_empty() {
+                                let enriched = bg.enrich_turn_brief(raw, mod_folder, None).await;
+                                *bg.brief_cache.write().await = Some((sv, enriched));
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
 
         state
     }
 
+    pub fn config_snapshot(&self) -> RuntimeConfig {
+        self.config.read().unwrap().clone()
+    }
+
     pub async fn current_mode(&self) -> AgentMode {
-        if self.config.read_only_locked {
+        if self.config.read().unwrap().read_only_locked {
             return AgentMode::Advisor;
         }
         *self.mode.read().await
     }
 
-    pub fn effective_mod<'a>(&'a self, requested: Option<&'a str>) -> Option<&'a str> {
+    pub fn effective_mod(&self, requested: Option<&str>) -> Option<String> {
         requested
             .filter(|s| !s.is_empty())
-            .or(self.config.default_mod.as_deref())
+            .map(|s| s.to_string())
+            .or_else(|| self.config.read().unwrap().default_mod.clone())
     }
 
     pub(crate) fn with_visibility(&self, mut params: Value) -> Value {
-        if self.config.omniscient {
+        if self.config.read().unwrap().omniscient {
             if let Some(obj) = params.as_object_mut() {
                 obj.insert("omniscient".into(), json!(true));
             }
         }
         params
+    }
+
+    pub fn runtime_summary(&self) -> Value {
+        let cfg = self.config_snapshot();
+        let running_bin = self.bridge.running_binary();
+        let running_bundle = running_bin.as_deref().and_then(enclosing_app_bundle);
+        let configured_bin = cfg.resolve_oc4core(cfg.default_mod.as_deref());
+        let configured_bundle = configured_bin.as_deref().and_then(enclosing_app_bundle);
+        let configured_supports_ctrl = configured_bin
+            .as_deref()
+            .map(binary_supports_control_bridge)
+            .unwrap_or(false);
+        let civ4_dir = cfg.resolve_civ4();
+        let mod_bins: serde_json::Map<String, Value> = cfg
+            .mod_bins
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v.to_string_lossy())))
+            .collect();
+
+        let mut obj = serde_json::Map::new();
+        if let Some(p) = running_bin {
+            obj.insert("running_binary".into(), json!(p.to_string_lossy()));
+        }
+        if let Some(b) = running_bundle {
+            obj.insert("running_app_bundle".into(), json!(b.to_string_lossy()));
+        }
+        if let Some(p) = configured_bin {
+            obj.insert("configured_binary".into(), json!(p.to_string_lossy()));
+        }
+        if let Some(b) = configured_bundle {
+            obj.insert("configured_app_bundle".into(), json!(b.to_string_lossy()));
+        }
+        obj.insert(
+            "configured_binary_supports_control".into(),
+            json!(configured_supports_ctrl),
+        );
+        if let Some(c) = civ4_dir {
+            obj.insert("civ4_dir".into(), json!(c.to_string_lossy()));
+        }
+        if let Some(m) = cfg.default_mod {
+            obj.insert("default_mod".into(), json!(m));
+        }
+        if !mod_bins.is_empty() {
+            obj.insert("mod_bins".into(), Value::Object(mod_bins));
+        }
+        obj.insert(
+            "config_file".into(),
+            json!(self.store.runtime_config_path().to_string_lossy()),
+        );
+        Value::Object(obj)
+    }
+
+    pub async fn enriched_status(&self) -> Value {
+        let mut st = self.bridge.try_status().await;
+        let cfg = self.config_snapshot();
+        let rt = self.runtime_summary();
+        if let Some(obj) = st.as_object_mut() {
+            if let Some(rt_obj) = rt.as_object() {
+                for (k, v) in rt_obj {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            obj.insert("agent_mode".into(), json!(self.current_mode().await.as_str()));
+            obj.insert("read_only_locked".into(), json!(cfg.read_only_locked));
+            obj.insert(
+                "visibility".into(),
+                json!(if cfg.omniscient { "omniscient" } else { "fair_play" }),
+            );
+        }
+        st
     }
 
     fn game_key_from_brief(&self, mod_folder: &str, brief: &Value) -> Option<String> {
@@ -191,12 +309,19 @@ pub fn list_tools() -> Value {
         },
         {
             "name": "civ4_setup",
-            "description": "Session lifecycle & game configuration: check status, discover valid mod/map/leader/option catalogs, validate NewGameSettings, launch a new game (interactive by default), or list/load/save .CivBeyondSwordSave files.",
+            "description": "Session lifecycle, binary selection, & game configuration: inspect status (including running_binary & configured_binary), list discovered OpenCiv4 binaries/macOS .app bundles, configure which oc4core binary / default_mod / civ4 dir to use (persisted in My Games/openciv4/mcp/config.json), discover valid mod/map/leader/option catalogs, validate NewGameSettings, launch a new game, or list/load/save .CivBeyondSwordSave files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "list_options", "validate", "start_new_game", "list_saves", "load_save", "save_game"] },
-                    "mod": { "type": "string", "description": "Optional mod name/path (defaults to server --default-mod)." },
+                    "action": { "type": "string", "enum": ["status", "list_binaries", "configure", "list_options", "validate", "start_new_game", "list_saves", "load_save", "save_game"] },
+                    "oc4core": { "type": "string", "description": "For configure (or one-off override on start_new_game/load_save/list_options): path to oc4core binary, macOS .app bundle, or discovered binary name (e.g. 'OpenCiv4 Fidelity BULL'). Pass '' in configure to clear." },
+                    "civ4": { "type": "string", "description": "For configure: Civ4 Beyond the Sword install root path (pass '' to clear)." },
+                    "default_mod": { "type": "string", "description": "For configure: default mod folder/name used when launches omit 'mod' (pass '' to clear)." },
+                    "mod_bin_map": { "type": "object", "additionalProperties": { "type": "string" }, "description": "For configure: map mod names to specific oc4core binaries or .app bundles." },
+                    "persist": { "type": "boolean", "default": true, "description": "For configure: persist overrides to My Games/openciv4/mcp/config.json." },
+                    "reset": { "type": "boolean", "default": false, "description": "For configure: clear persisted overrides and restore startup defaults." },
+                    "allow_incompatible": { "type": "boolean", "default": false, "description": "For configure: allow selecting a binary without MCP ControlServer (--control-port) support." },
+                    "mod": { "type": "string", "description": "Optional mod name/path (defaults to configured default_mod)." },
                     "category": { "type": "string", "enum": ["overview", "maps", "sizes", "climates", "sea_levels", "eras", "speeds", "handicaps", "leaders", "civs", "options", "victories", "mods", "saves"] },
                     "map_script": { "type": "string", "description": "For list_options: return custom mapOptions for a specific map script." },
                     "refresh": { "type": "boolean", "description": "For list_options: force fresh catalog dump." },
@@ -373,17 +498,7 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value> {
 
 pub async fn read_resource(state: &AppState, uri: &str) -> Result<Value> {
     let content = match uri {
-        "civ4://session/status" => {
-            let mut st = state.bridge.try_status().await;
-            if let Some(obj) = st.as_object_mut() {
-                obj.insert("agent_mode".into(), json!(state.current_mode().await.as_str()));
-                obj.insert(
-                    "visibility".into(),
-                    json!(if state.config.omniscient { "omniscient" } else { "fair_play" }),
-                );
-            }
-            st
-        }
+        "civ4://session/status" => state.enriched_status().await,
         "civ4://game/turn-brief" => {
             let st = state.bridge.try_status().await;
             let mod_folder = st.get("mod").and_then(|v| v.as_str()).unwrap_or("");
@@ -396,14 +511,14 @@ pub async fn read_resource(state: &AppState, uri: &str) -> Result<Value> {
         "civ4://catalog/setup" => {
             let st = state.bridge.try_status().await;
             let mod_name = st.get("mod").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-            let cat = state.catalog.get_catalog(mod_name, false).await?;
+            let cat = state.catalog.get_catalog(mod_name, None, false).await?;
             slice_setup_catalog(&cat, None, None)
         }
         u if u.starts_with("civ4://catalog/rules/") => {
             let table = u.trim_start_matches("civ4://catalog/rules/");
             let st = state.bridge.try_status().await;
             let mod_name = st.get("mod").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-            let cat = state.catalog.get_catalog(mod_name, false).await?;
+            let cat = state.catalog.get_catalog(mod_name, None, false).await?;
             cat.pointer(&format!("/rules/{}", table))
                 .cloned()
                 .ok_or_else(|| anyhow!("unknown rules table '{}'", table))?
@@ -610,27 +725,183 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                 .get("action")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("missing required 'action'"))?;
-            let mod_name = state.effective_mod(args.get("mod").and_then(|v| v.as_str()));
+            let mod_name_owned = state.effective_mod(args.get("mod").and_then(|v| v.as_str()));
+            let mod_name = mod_name_owned.as_deref();
+
+            // Resolve optional one-off oc4core override for non-configure actions
+            let one_off_bin: Option<PathBuf> = if action != "configure" {
+                if let Some(spec) = args.get("oc4core").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let running_bin = state.bridge.running_binary();
+                    let cfg_snap = state.config_snapshot();
+                    let resolved = cfg_snap.resolve_binary_spec(spec, running_bin.as_deref())?;
+                    Some(resolved.path)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             match action {
-                "status" => {
-                    let mut st = state.bridge.try_status().await;
-                    if let Some(obj) = st.as_object_mut() {
-                        obj.insert("agent_mode".into(), json!(state.current_mode().await.as_str()));
-                        obj.insert("read_only_locked".into(), json!(state.config.read_only_locked));
-                        obj.insert(
-                            "visibility".into(),
-                            json!(if state.config.omniscient { "omniscient" } else { "fair_play" }),
-                        );
+                "status" => text_reply(state.enriched_status().await),
+
+                "list_binaries" => {
+                    let cfg = state.config_snapshot();
+                    let running_bin = state.bridge.running_binary();
+                    let binaries = cfg.discover_binaries(running_bin.as_deref());
+                    text_reply(json!({
+                        "runtime": state.runtime_summary(),
+                        "binaries": binaries
+                    }))
+                }
+
+                "configure" => {
+                    let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let persist = args.get("persist").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let allow_incompatible = args
+                        .get("allow_incompatible")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    if reset {
+                        {
+                            let mut guard = state.config.write().unwrap();
+                            *guard = state.startup_config.clone();
+                        }
+                        let _ = state.store.clear_runtime_config();
+                        return text_reply(json!({
+                            "ok": true,
+                            "reset": true,
+                            "runtime": state.runtime_summary()
+                        }));
                     }
-                    text_reply(st)
+
+                    let running_bin = state.bridge.running_binary();
+                    let mut cfg = state.config_snapshot();
+                    let mut warnings: Vec<String> = Vec::new();
+                    let mut auto_selected_mod: Option<String> = None;
+                    let explicit_default_mod = args.get("default_mod").is_some();
+
+                    if let Some(spec) = args.get("oc4core").and_then(|v| v.as_str()) {
+                        let trimmed = spec.trim();
+                        if trimmed.is_empty() {
+                            cfg.oc4core = None;
+                        } else {
+                            let resolved = cfg.resolve_binary_spec(trimmed, running_bin.as_deref())?;
+                            if !resolved.supports_control_bridge && !allow_incompatible {
+                                let compatible: Vec<Value> = cfg
+                                    .discover_binaries(running_bin.as_deref())
+                                    .into_iter()
+                                    .filter(|b| b.supports_control_bridge)
+                                    .map(|b| json!({ "name": b.name, "path": b.path, "app_bundle": b.app_bundle }))
+                                    .collect();
+                                return text_reply(json!({
+                                    "ok": false,
+                                    "error": "BINARY_LACKS_CONTROL_BRIDGE",
+                                    "selected_binary": resolved.path.to_string_lossy(),
+                                    "app_bundle": resolved.app_bundle.map(|p| p.to_string_lossy().to_string()),
+                                    "default_mod_hint": resolved.default_mod_hint,
+                                    "message": "Selected oc4core binary was built without MCP ControlServer (--control-port) support and cannot be controlled by oc4-mcp. Choose a compatible binary below (or rebuild that bundle with ControlServer), or pass allow_incompatible=true to store it anyway.",
+                                    "compatible_binaries": compatible
+                                }));
+                            }
+                            if !resolved.supports_control_bridge {
+                                warnings.push(format!(
+                                    "Selected binary '{}' does not advertise --control-port; MCP launches with it will fail to connect unless rebuilt with ControlServer.",
+                                    resolved.path.display()
+                                ));
+                            }
+                            cfg.oc4core = Some(resolved.path);
+                            if !explicit_default_mod {
+                                if let Some(hint) = resolved.default_mod_hint {
+                                    cfg.default_mod = Some(hint.clone());
+                                    auto_selected_mod = Some(hint);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(civ4_spec) = args.get("civ4").and_then(|v| v.as_str()) {
+                        let trimmed = civ4_spec.trim();
+                        if trimmed.is_empty() {
+                            cfg.civ4 = None;
+                        } else {
+                            let p = expand_tilde(Path::new(trimmed));
+                            if !is_civ4_root(&p) {
+                                return Err(anyhow!(
+                                    "'{}' does not look like a Civ4 Beyond the Sword root (missing Assets/ and Beyond the Sword/)",
+                                    p.display()
+                                ));
+                            }
+                            cfg.civ4 = Some(p);
+                        }
+                    }
+
+                    if let Some(mod_spec) = args.get("default_mod").and_then(|v| v.as_str()) {
+                        let trimmed = mod_spec.trim();
+                        if trimmed.is_empty() {
+                            cfg.default_mod = None;
+                        } else {
+                            cfg.default_mod = Some(expand_tilde(Path::new(trimmed)).to_string_lossy().to_string());
+                        }
+                    }
+
+                    if let Some(map_obj) = args.get("mod_bin_map").and_then(|v| v.as_object()) {
+                        for (k, v) in map_obj {
+                            if let Some(spec) = v.as_str() {
+                                let trimmed = spec.trim();
+                                if trimmed.is_empty() {
+                                    cfg.mod_bins.remove(k);
+                                } else {
+                                    let resolved = cfg.resolve_binary_spec(trimmed, running_bin.as_deref())?;
+                                    cfg.mod_bins.insert(k.clone(), resolved.path);
+                                }
+                            }
+                        }
+                    }
+
+                    // Commit live config
+                    {
+                        let mut guard = state.config.write().unwrap();
+                        *guard = cfg.clone();
+                    }
+
+                    if persist {
+                        let saved = SavedRuntimeConfig {
+                            oc4core: cfg.oc4core.as_ref().map(|p| p.to_string_lossy().to_string()),
+                            civ4: cfg.civ4.as_ref().map(|p| p.to_string_lossy().to_string()),
+                            default_mod: cfg.default_mod.clone(),
+                            mod_bins: cfg
+                                .mod_bins
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.to_string_lossy().to_string()))
+                                .collect(),
+                        };
+                        state.store.save_runtime_config(&saved)?;
+                    }
+
+                    let mut out = json!({
+                        "ok": true,
+                        "persisted": persist,
+                        "runtime": state.runtime_summary()
+                    });
+                    if let Some(m) = auto_selected_mod {
+                        out["auto_selected_default_mod"] = json!(m);
+                    }
+                    if !warnings.is_empty() {
+                        out["warnings"] = json!(warnings);
+                    }
+                    text_reply(out)
                 }
 
                 "list_options" => {
                     let cat_slice = args.get("category").and_then(|v| v.as_str());
                     let map_script = args.get("map_script").and_then(|v| v.as_str());
                     let refresh = args.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let catalog = state.catalog.get_catalog(mod_name, refresh).await?;
+                    let catalog = state
+                        .catalog
+                        .get_catalog(mod_name, one_off_bin.as_deref(), refresh)
+                        .await?;
                     text_reply(slice_setup_catalog(&catalog, cat_slice, map_script))
                 }
 
@@ -638,7 +909,10 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                     let cfg = args
                         .get("config")
                         .ok_or_else(|| anyhow!("missing required 'config' object"))?;
-                    let catalog = state.catalog.get_catalog(mod_name, false).await?;
+                    let catalog = state
+                        .catalog
+                        .get_catalog(mod_name, one_off_bin.as_deref(), false)
+                        .await?;
                     let mut res = state.catalog.validate_config(&catalog, cfg);
                     let st = state.bridge.try_status().await;
                     if st.get("running").and_then(|v| v.as_bool()) == Some(true)
@@ -672,7 +946,10 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                         .ok_or_else(|| anyhow!("missing required 'config' object"))?;
                     let headless = args.get("headless").and_then(|v| v.as_bool()).unwrap_or(false);
 
-                    let catalog = state.catalog.get_catalog(mod_name, false).await?;
+                    let catalog = state
+                        .catalog
+                        .get_catalog(mod_name, one_off_bin.as_deref(), false)
+                        .await?;
                     let validation = state.catalog.validate_config(&catalog, cfg);
                     if validation.get("valid").and_then(|v| v.as_bool()) != Some(true) {
                         return text_reply(json!({
@@ -682,13 +959,19 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                         }));
                     }
 
-                    let cfg_path = state.config.mcp_dir().join("launch_new_game.json");
+                    let cfg_path = state.config_snapshot().mcp_dir().join("launch_new_game.json");
                     write_atomic(&cfg_path, &serde_json::to_vec_pretty(cfg)?)?;
 
                     *state.brief_cache.write().await = None;
                     let st = state
                         .bridge
-                        .launch_oc4core(mod_name, Some(&cfg_path), None, headless)
+                        .launch_oc4core(
+                            mod_name,
+                            one_off_bin.as_deref(),
+                            Some(&cfg_path),
+                            None,
+                            headless,
+                        )
                         .await?;
                     let mod_folder = st.get("mod").and_then(|v| v.as_str()).unwrap_or("");
                     let brief = match state
@@ -708,6 +991,7 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                     text_reply(json!({
                         "ok": true,
                         "session": st,
+                        "runtime": state.runtime_summary(),
                         "turn_brief": brief
                     }))
                 }
@@ -723,7 +1007,10 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                             return text_reply(json!({ "saves": cat["saves"] }));
                         }
                     }
-                    let cat = state.catalog.get_catalog(mod_name, false).await?;
+                    let cat = state
+                        .catalog
+                        .get_catalog(mod_name, one_off_bin.as_deref(), false)
+                        .await?;
                     text_reply(json!({ "saves": cat["saves"] }))
                 }
 
@@ -745,9 +1032,22 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
 
                     *state.brief_cache.write().await = None;
                     let st = state.bridge.try_status().await;
+                    let running_bin = state.bridge.running_binary();
+                    let target_bin = one_off_bin
+                        .clone()
+                        .or_else(|| state.config_snapshot().resolve_oc4core(mod_name));
+                    let same_binary = match (&running_bin, &target_bin) {
+                        (Some(r), Some(t)) => {
+                            std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())
+                                == std::fs::canonicalize(t).unwrap_or_else(|_| t.clone())
+                        }
+                        _ => one_off_bin.is_none(),
+                    };
+
                     let new_st = if st.get("running").and_then(|v| v.as_bool()) == Some(true)
                         && !headless
                         && mod_name.is_none()
+                        && same_binary
                     {
                         let prev_pid = st.get("pid").and_then(|v| v.as_u64());
                         let _ = state
@@ -761,7 +1061,13 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                     } else {
                         state
                             .bridge
-                            .launch_oc4core(mod_name, None, Some(std::path::Path::new(path_str)), headless)
+                            .launch_oc4core(
+                                mod_name,
+                                one_off_bin.as_deref(),
+                                None,
+                                Some(std::path::Path::new(path_str)),
+                                headless,
+                            )
                             .await?
                     };
                     let mod_folder = new_st.get("mod").and_then(|v| v.as_str()).unwrap_or("");
@@ -776,6 +1082,7 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                     text_reply(json!({
                         "ok": true,
                         "session": new_st,
+                        "runtime": state.runtime_summary(),
                         "turn_brief": brief
                     }))
                 }
@@ -817,7 +1124,7 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("missing 'action'"))?;
             if action == "set_mode" {
-                if state.config.read_only_locked {
+                if state.config_snapshot().read_only_locked {
                     return text_reply(json!({
                         "ok": false,
                         "error": "READ_ONLY_LOCKED",
@@ -889,5 +1196,103 @@ pub async fn call_tool(state: &AppState, name: &str, args: Value) -> Result<Valu
         }
 
         _ => Err(anyhow!("unknown tool: {}", name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_json(resp: Value) -> Value {
+        let txt = resp["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(txt).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_configure_binary_persistence_and_compat_guard() {
+        let tmp = std::env::temp_dir().join(format!("oc4_mcp_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let good_app = tmp.join("OpenCiv4 Modern.app");
+        std::fs::create_dir_all(good_app.join("Contents/MacOS")).unwrap();
+        let good_bin = good_app.join("Contents/MacOS/oc4core");
+        std::fs::write(&good_bin, b"binary with --control-port enabled").unwrap();
+
+        let old_app = tmp.join("OpenCiv4 Legacy.app");
+        std::fs::create_dir_all(old_app.join("Contents/MacOS")).unwrap();
+        let old_bin = old_app.join("Contents/MacOS/oc4core");
+        std::fs::write(&old_bin, b"old binary without bridge").unwrap();
+
+        let base_cfg = RuntimeConfig {
+            oc4core: None,
+            civ4: None,
+            default_mod: None,
+            mod_bins: Default::default(),
+            documents_dir: tmp.clone(),
+            read_only_locked: false,
+            omniscient: false,
+        };
+        let state = AppState::new(base_cfg.clone());
+
+        // 1. Rejects incompatible binary by default
+        let rej = extract_json(
+            call_tool(
+                &state,
+                "civ4_setup",
+                json!({ "action": "configure", "oc4core": old_app.to_string_lossy() }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(rej["ok"], false);
+        assert_eq!(rej["error"], "BINARY_LACKS_CONTROL_BRIDGE");
+
+        // 2. Accepts compatible .app bundle path and persists to config.json
+        let ok = extract_json(
+            call_tool(
+                &state,
+                "civ4_setup",
+                json!({
+                    "action": "configure",
+                    "oc4core": good_app.to_string_lossy(),
+                    "default_mod": "BUGMod"
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["persisted"], true);
+        assert_eq!(
+            ok["runtime"]["configured_binary"],
+            good_bin.to_string_lossy().as_ref()
+        );
+        assert_eq!(ok["runtime"]["default_mod"], "BUGMod");
+
+        // 3. Reloading a fresh AppState picks up persisted oc4core + default_mod
+        let reloaded = AppState::new(base_cfg.clone());
+        let rt = reloaded.runtime_summary();
+        assert_eq!(
+            rt["configured_binary"],
+            good_bin.to_string_lossy().as_ref()
+        );
+        assert_eq!(rt["default_mod"], "BUGMod");
+
+        // 4. Reset clears persisted overrides
+        let rst = extract_json(
+            call_tool(
+                &reloaded,
+                "civ4_setup",
+                json!({ "action": "configure", "reset": true }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(rst["ok"], true);
+        assert_eq!(rst["reset"], true);
+        assert!(!reloaded.store.runtime_config_path().exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -91,7 +91,7 @@ fn run_blocking(
             let params: Value = serde_json::from_str(&params_json).unwrap_or_else(|_| json!({}));
             let res: Result<Value> = h_rpc.block_on(async {
                 if method == "session.status" {
-                    return Ok(st_rpc.bridge.try_status().await);
+                    return Ok(st_rpc.enriched_status().await);
                 }
                 let want_tsv = method == "game.empire"
                     && params.get("detail").and_then(|x| x.as_str()) == Some("tsv");

@@ -4,17 +4,18 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use tokio::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct CatalogManager {
-    config: RuntimeConfig,
+    config: Arc<RwLock<RuntimeConfig>>,
     store: LocalStore,
 }
 
 impl CatalogManager {
-    pub fn new(config: RuntimeConfig, store: LocalStore) -> Self {
+    pub fn new(config: Arc<RwLock<RuntimeConfig>>, store: LocalStore) -> Self {
         Self { config, store }
     }
 
@@ -34,7 +35,12 @@ impl CatalogManager {
         self.store.catalogs_dir().join(format!("{}.json", key))
     }
 
-    pub async fn get_catalog(&self, mod_name: Option<&str>, refresh: bool) -> Result<Value> {
+    pub async fn get_catalog(
+        &self,
+        mod_name: Option<&str>,
+        oc4core_override: Option<&Path>,
+        refresh: bool,
+    ) -> Result<Value> {
         let cache = self.cache_path(mod_name);
         if !refresh {
             if let Ok(txt) = fs::read_to_string(&cache) {
@@ -44,18 +50,18 @@ impl CatalogManager {
             }
         }
 
-        let oc4core = self
-            .config
-            .resolve_oc4core(mod_name)
-            .ok_or_else(|| anyhow!("oc4core binary not found; pass --oc4core or set OC4_CORE_BIN"))?;
-        let civ4 = self
-            .config
+        let cfg = self.config.read().unwrap().clone();
+        let oc4core = oc4core_override
+            .map(|p| p.to_path_buf())
+            .or_else(|| cfg.resolve_oc4core(mod_name))
+            .ok_or_else(|| anyhow!("oc4core binary not found; configure it with civ4_setup(action='configure') or pass --oc4core"))?;
+        let civ4 = cfg
             .resolve_civ4()
-            .ok_or_else(|| anyhow!("Civ4 Beyond the Sword folder not found; pass --civ4 or set OC4_CIV4_DIR"))?;
+            .ok_or_else(|| anyhow!("Civ4 Beyond the Sword folder not found; configure it with civ4_setup(action='configure') or pass --civ4"))?;
 
         let tmp = cache.with_extension("dump.json");
         let mut cmd = Command::new(&oc4core);
-        cmd.env("OC4_DOCUMENTS", &self.config.documents_dir);
+        cmd.env("OC4_DOCUMENTS", &cfg.documents_dir);
         cmd.arg("--civ4").arg(&civ4);
         if let Some(m) = mod_name.filter(|s| !s.is_empty()) {
             cmd.arg("--mod").arg(m);
@@ -351,7 +357,7 @@ mod tests {
             ]
         });
         let tmp = std::env::temp_dir().join("oc4_mcp_test_cat");
-        let cfg = RuntimeConfig {
+        let cfg = Arc::new(RwLock::new(RuntimeConfig {
             oc4core: None,
             civ4: None,
             default_mod: None,
@@ -359,7 +365,7 @@ mod tests {
             documents_dir: tmp.clone(),
             read_only_locked: false,
             omniscient: false,
-        };
+        }));
         let mgr = CatalogManager::new(cfg, LocalStore::new(tmp));
 
         // Good config with short names + auto-resolved civ from leader

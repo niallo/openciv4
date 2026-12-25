@@ -1,12 +1,12 @@
-use crate::discovery::RuntimeConfig;
+use crate::discovery::{binary_supports_control_bridge, running_binary_for_pid, RuntimeConfig};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -47,14 +47,14 @@ impl ActiveConn {
 
 #[derive(Clone)]
 pub struct BridgeClient {
-    config: RuntimeConfig,
+    config: Arc<RwLock<RuntimeConfig>>,
     conn: Arc<Mutex<Option<ActiveConn>>>,
     next_id: Arc<AtomicU64>,
     events_tx: broadcast::Sender<BridgeEvent>,
 }
 
 impl BridgeClient {
-    pub fn new(config: RuntimeConfig) -> Self {
+    pub fn new(config: Arc<RwLock<RuntimeConfig>>) -> Self {
         let (events_tx, _) = broadcast::channel(64);
         Self {
             config,
@@ -69,7 +69,8 @@ impl BridgeClient {
     }
 
     pub fn read_discovery(&self) -> Option<DiscoveryInfo> {
-        let txt = fs::read_to_string(self.config.control_json_path()).ok()?;
+        let ctrl_path = self.config.read().unwrap().control_json_path();
+        let txt = fs::read_to_string(ctrl_path).ok()?;
         let val: Value = serde_json::from_str(&txt).ok()?;
         let pid = val.get("pid")?.as_u64()?;
         if !is_pid_alive(pid) {
@@ -281,14 +282,36 @@ impl BridgeClient {
         }
     }
 
+    pub fn running_binary(&self) -> Option<PathBuf> {
+        let disc = self.read_discovery()?;
+        running_binary_for_pid(disc.pid)
+    }
+
     /// Launches a fresh oc4core instance (either new game JSON or load save) and waits for it to be ready.
     pub async fn launch_oc4core(
         &self,
         mod_name: Option<&str>,
+        oc4core_override: Option<&Path>,
         new_game_json: Option<&Path>,
         load_save: Option<&Path>,
         headless: bool,
     ) -> Result<Value> {
+        let cfg = self.config.read().unwrap().clone();
+
+        let oc4core = oc4core_override
+            .map(|p| p.to_path_buf())
+            .or_else(|| cfg.resolve_oc4core(mod_name))
+            .ok_or_else(|| anyhow!("oc4core binary not found; configure it with civ4_setup(action='configure') or pass --oc4core"))?;
+        if !binary_supports_control_bridge(&oc4core) {
+            return Err(anyhow!(
+                "selected oc4core binary '{}' was built without MCP ControlServer (--control-port) support and cannot connect to oc4-mcp; run civ4_setup(action='list_binaries') to pick a compatible build",
+                oc4core.display()
+            ));
+        }
+        let civ4 = cfg
+            .resolve_civ4()
+            .ok_or_else(|| anyhow!("Civ4 Beyond the Sword folder not found; configure it with civ4_setup(action='configure') or pass --civ4"))?;
+
         // Quit any existing instance cleanly so we don't have two competing windows
         let prev_pid = self.read_discovery().map(|d| d.pid);
         if prev_pid.is_some() {
@@ -299,17 +322,8 @@ impl BridgeClient {
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
 
-        let oc4core = self
-            .config
-            .resolve_oc4core(mod_name)
-            .ok_or_else(|| anyhow!("oc4core binary not found; pass --oc4core or set OC4_CORE_BIN"))?;
-        let civ4 = self
-            .config
-            .resolve_civ4()
-            .ok_or_else(|| anyhow!("Civ4 Beyond the Sword folder not found; pass --civ4 or set OC4_CIV4_DIR"))?;
-
         let mut cmd = Command::new(&oc4core);
-        cmd.env("OC4_DOCUMENTS", &self.config.documents_dir);
+        cmd.env("OC4_DOCUMENTS", &cfg.documents_dir);
         cmd.arg("--civ4").arg(&civ4);
         if let Some(m) = mod_name.filter(|s| !s.is_empty()) {
             cmd.arg("--mod").arg(m);
@@ -326,8 +340,8 @@ impl BridgeClient {
             cmd.arg("--load").arg(save_path);
         }
         cmd.stdin(std::process::Stdio::null());
-        let log_path = self.config.mcp_dir().join("last_launch.log");
-        let _ = fs::create_dir_all(self.config.mcp_dir());
+        let log_path = cfg.mcp_dir().join("last_launch.log");
+        let _ = fs::create_dir_all(cfg.mcp_dir());
         if let Ok(log_file) = fs::File::create(&log_path) {
             if let Ok(log_err) = log_file.try_clone() {
                 cmd.stdout(std::process::Stdio::from(log_file));

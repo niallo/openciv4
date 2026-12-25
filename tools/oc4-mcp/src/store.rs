@@ -39,6 +39,18 @@ pub struct TurnSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SavedRuntimeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oc4core: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub civ4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mod: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub mod_bins: std::collections::HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GameMemory {
     pub plan: TurnPlan,
     #[serde(default)]
@@ -66,6 +78,31 @@ impl LocalStore {
         let dir = self.root.join("games");
         let _ = fs::create_dir_all(&dir);
         dir
+    }
+
+    pub fn runtime_config_path(&self) -> PathBuf {
+        self.root.join("config.json")
+    }
+
+    pub fn load_runtime_config(&self) -> SavedRuntimeConfig {
+        if let Ok(txt) = fs::read_to_string(self.runtime_config_path()) {
+            if let Ok(cfg) = serde_json::from_str::<SavedRuntimeConfig>(&txt) {
+                return cfg;
+            }
+        }
+        SavedRuntimeConfig::default()
+    }
+
+    pub fn save_runtime_config(&self, cfg: &SavedRuntimeConfig) -> Result<()> {
+        write_atomic(&self.runtime_config_path(), &serde_json::to_vec_pretty(cfg)?)
+    }
+
+    pub fn clear_runtime_config(&self) -> Result<()> {
+        let p = self.runtime_config_path();
+        if p.exists() {
+            fs::remove_file(p)?;
+        }
+        Ok(())
     }
 
     pub fn game_key(mod_folder: &str, map_seed: i64, civ: &str, leader: &str) -> String {

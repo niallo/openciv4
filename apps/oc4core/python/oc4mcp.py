@@ -1522,31 +1522,236 @@ def _feature_tag(plot):
 	return ft.replace('FEATURE_', '').lower()[:4]
 
 
+def _plot_touches_fog(plot, me_team_id, omni):
+	if omni or me_team_id < 0:
+		return False
+	m = _map()
+	w, h = m.getGridWidth(), m.getGridHeight()
+	x, y = plot.getX(), plot.getY()
+	for dy in (-1, 0, 1):
+		ny = y + dy
+		if ny < 0 or ny >= h:
+			if m.isWrapY():
+				ny %= h
+			else:
+				continue
+		for dx in (-1, 0, 1):
+			if dx == 0 and dy == 0:
+				continue
+			nx = x + dx
+			if nx < 0 or nx >= w:
+				if m.isWrapX():
+					nx %= w
+				else:
+					continue
+			np = m.plot(nx, ny)
+			if np and not np.isNone() and not np.isRevealed(me_team_id, False):
+				return True
+	return False
+
+
+def _build_dynamic_legend(present):
+	parts = []
+	if '?' in present:
+		parts.append('?=fog')
+	if '.' in present:
+		parts.append('.=ocean(salt)')
+	if '~' in present:
+		parts.append('~=coast(salt)')
+	if 'L' in present:
+		parts.append('L=lake(fresh)')
+	for lo, hi, name in (
+		('g', 'G', 'grass'),
+		('p', 'P', 'plains'),
+		('d', 'D', 'desert'),
+		('t', 'T', 'tundra'),
+		('s', 'S', 'snow'),
+		('x', 'X', 'other'),
+	):
+		has_lo = lo in present
+		has_hi = hi in present
+		if has_lo and has_hi:
+			parts.append('%s/%s=%s/hill' % (lo, hi, name))
+		elif has_lo:
+			parts.append('%s=%s' % (lo, name))
+		elif has_hi:
+			parts.append('%s=%s_hill' % (hi, name))
+	if '^' in present:
+		parts.append('^=peak')
+	if 'C' in present:
+		parts.append('C=our_city')
+	if 'E' in present:
+		parts.append('E=other_city')
+	if '*' in present:
+		parts.append('*=worked')
+	return ' '.join(parts)
+
+
+def _dir_label(avg_dx, avg_dy):
+	ns = 'N' if avg_dy >= 0.75 else ('S' if avg_dy <= -0.75 else '')
+	ew = 'E' if avg_dx >= 0.75 else ('W' if avg_dx <= -0.75 else '')
+	return (ns + ew) or 'C'
+
+
+def _summarize_water_bodies(water_cells, me_team_id, omni):
+	"""Fair-play 8-connected components over revealed water tiles in the region, split by lake vs salt."""
+	visited = set()
+	bodies = []
+	for key in water_cells:
+		if key in visited:
+			continue
+		is_lake = water_cells[key][3]
+		stack = [key]
+		visited.add(key)
+		comp = []
+		while stack:
+			cdx, cdy = stack.pop()
+			comp.append((cdx, cdy) + water_cells[(cdx, cdy)])
+			for ndy in (cdy - 1, cdy, cdy + 1):
+				for ndx in (cdx - 1, cdx, cdx + 1):
+					nk = (ndx, ndy)
+					if nk not in visited and nk in water_cells and water_cells[nk][3] == is_lake:
+						visited.add(nk)
+						stack.append(nk)
+		count = len(comp)
+		avg_dx = sum(c[0] for c in comp) / float(count)
+		avg_dy = sum(c[1] for c in comp) / float(count)
+		min_dx_cell = min(comp, key=lambda c: c[0])
+		max_dx_cell = max(comp, key=lambda c: c[0])
+		min_dy_cell = min(comp, key=lambda c: c[1])
+		max_dy_cell = max(comp, key=lambda c: c[1])
+		bbox = [min_dx_cell[2], min_dy_cell[3], max_dx_cell[2], max_dy_cell[3]]
+		touches_fog = any(_plot_touches_fog(c[4], me_team_id, omni) for c in comp)
+		if is_lake:
+			kind = 'lake'
+		else:
+			wtypes = set(c[6] for c in comp)
+			if 'coast' in wtypes and 'ocean' in wtypes:
+				kind = 'sea'
+			elif 'ocean' in wtypes:
+				kind = 'ocean'
+			else:
+				kind = 'coast'
+		entry = {
+			'kind': kind,
+			'lake': bool(is_lake),
+			'fresh_water': bool(is_lake),
+			'tiles': count,
+			'dir': _dir_label(avg_dx, avg_dy),
+			'bbox': bbox,
+			'touches_fog': touches_fog,
+		}
+		if is_lake and count <= 4:
+			entry['coords'] = sorted([[c[2], c[3]] for c in comp])
+		bodies.append(entry)
+	bodies.sort(key=lambda b: (1 if b['lake'] else 0, -b['tiles'], b['bbox']))
+	return bodies
+
+
+def _pack_tile(plot, me_team_id, omni, worked):
+	gc = _gc()
+	is_water = bool(plot.isWater())
+	is_lake = bool(plot.isLake()) if is_water else False
+	is_fresh = is_lake if is_water else bool(plot.isFreshWater())
+	is_coastal = _is_salt_coastal(plot, me_team_id, omni) if not is_water else False
+	vis = bool(omni or plot.isVisible(me_team_id, False))
+	if plot.isPeak():
+		ptype = 'peak'
+	elif plot.isHills():
+		ptype = 'hills'
+	elif is_water:
+		ptype = 'water'
+	else:
+		ptype = 'land'
+	flags = []
+	if is_water:
+		flags.append('w')
+	if is_lake:
+		flags.append('l')
+	if is_fresh:
+		flags.append('f')
+	if is_coastal:
+		flags.append('c')
+	if plot.isRiver():
+		flags.append('r')
+	if vis:
+		flags.append('v')
+	if worked:
+		flags.append('k')
+	bonus = plot.getBonusType(me_team_id if not omni else -1)
+	res = _u(gc.getBonusInfo(bonus).getType()).replace('BONUS_', '') if bonus >= 0 else None
+	imp_id = plot.getImprovementType()
+	imp = _u(gc.getImprovementInfo(imp_id).getType()).replace('IMPROVEMENT_', '') if imp_id >= 0 else None
+	rt_id = plot.getRouteType()
+	rt = _u(gc.getRouteInfo(rt_id).getType()).replace('ROUTE_', '') if rt_id >= 0 else None
+	ft = _feature_tag(plot)
+	owner = plot.getOwner() if plot.getOwner() >= 0 else None
+	ylds = [plot.calculateYield(0, True), plot.calculateYield(1, True), plot.calculateYield(2, True)]
+	city_name = _clean_text(plot.getPlotCity().getName()) if plot.isCity() else None
+	units = None
+	if vis and plot.getNumUnits() > 0:
+		ulist = []
+		for i in range(plot.getNumUnits()):
+			u = plot.getUnit(i)
+			if u and not u.isNone() and (omni or not u.isInvisible(me_team_id, False)):
+				ulist.append('%d:%s' % (u.getOwner(), _u(gc.getUnitInfo(u.getUnitType()).getType()).replace('UNIT_', '')))
+		if ulist:
+			units = ulist[:6]
+	return [
+		plot.getX(),
+		plot.getY(),
+		_terrain_short(plot),
+		ptype,
+		ft,
+		res,
+		imp,
+		rt,
+		owner,
+		ylds,
+		''.join(flags),
+		city_name,
+		units,
+	]
+
+
 def _plot_notable(plot, me, me_team_id, omni):
+	"""Returns high-signal notable dict (cities, resources, units, improvements, routes, rivers, special features, foreign borders)."""
 	gc = _gc()
 	info = {}
 	vis = omni or plot.isVisible(me_team_id, False)
+	high_signal = False
 	if plot.isCity():
 		c = plot.getPlotCity()
 		info['city'] = _clean_text(c.getName())
 		info['city_owner'] = c.getOwner()
 		info['city_pop'] = c.getPopulation()
+		high_signal = True
 	bonus = plot.getBonusType(me_team_id if not omni else -1)
 	if bonus >= 0:
 		info['res'] = _u(gc.getBonusInfo(bonus).getType()).replace('BONUS_', '')
+		high_signal = True
 	imp = plot.getImprovementType()
 	if imp >= 0:
 		info['imp'] = _u(gc.getImprovementInfo(imp).getType()).replace('IMPROVEMENT_', '')
+		high_signal = True
 	rt = plot.getRouteType()
 	if rt >= 0:
 		info['route'] = _u(gc.getRouteInfo(rt).getType()).replace('ROUTE_', '')
+		high_signal = True
 	ft = _feature_tag(plot)
 	if ft:
 		info['feat'] = ft
+		if ft not in ('for', 'jng'):
+			high_signal = True
 	if plot.isRiver():
 		info['river'] = True
-	if plot.getOwner() >= 0:
-		info['owner'] = plot.getOwner()
+		high_signal = True
+	owner = plot.getOwner()
+	if owner >= 0:
+		info['owner'] = owner
+		if owner != me:
+			info['foreign'] = True
+			high_signal = True
 	if vis and plot.getNumUnits() > 0:
 		units = []
 		for i in range(plot.getNumUnits()):
@@ -1557,7 +1762,8 @@ def _plot_notable(plot, me, me_team_id, omni):
 			info['units'] = units[:6]
 			if len(units) > 6:
 				info['units_more'] = len(units) - 6
-	if info:
+			high_signal = True
+	if high_signal:
 		info['x'] = plot.getX()
 		info['y'] = plot.getY()
 		_attach_plot_terrain(info, plot, me_team_id, omni)
@@ -1601,8 +1807,17 @@ def _rpc_map(params, host_ctx):
 					u, _ = player.firstUnit(False)
 					cx, cy = (u.getX(), u.getY()) if (u and not u.isNone()) else (w // 2, h // 2)
 
-		rows = []
+		# Pass 1: gather revealed tiles, water bodies, cover counts, and bounding box
+		cell_chars = {}
+		water_cells = {}
+		cover = {}
 		notables = []
+		packed_tiles = []
+		min_dx, max_dx = rad, -rad
+		min_dy, max_dy = rad, -rad
+		any_revealed = False
+
+		valid_dys = []
 		for dy in range(rad, -rad - 1, -1):
 			y = cy + dy
 			if y < 0 or y >= h:
@@ -1610,26 +1825,47 @@ def _rpc_map(params, host_ctx):
 					y %= h
 				else:
 					continue
-			chars = []
-			for dx in range(-rad, rad + 1):
-				x = cx + dx
-				if x < 0 or x >= w:
-					if m.isWrapX():
-						x %= w
-					else:
-						chars.append(' ')
-						continue
+			valid_dys.append((dy, y))
+
+		valid_dxs = []
+		for dx in range(-rad, rad + 1):
+			x = cx + dx
+			if x < 0 or x >= w:
+				if m.isWrapX():
+					x %= w
+				else:
+					continue
+			valid_dxs.append((dx, x))
+
+		for dy, y in valid_dys:
+			for dx, x in valid_dxs:
 				p = m.plot(x, y)
 				if not p or p.isNone() or (not omni and not p.isRevealed(me_team_id, False)):
-					chars.append('?')
+					cell_chars[(dx, dy)] = '?'
 					continue
+				any_revealed = True
+				if dx < min_dx:
+					min_dx = dx
+				if dx > max_dx:
+					max_dx = dx
+				if dy < min_dy:
+					min_dy = dy
+				if dy > max_dy:
+					max_dy = dy
 				worked = bool(target_city and target_city.isWorkingPlot(p) and not p.isCity())
 				if p.isCity():
-					chars.append('C' if p.getOwner() == me else 'E')
+					ch = 'C' if p.getOwner() == me else 'E'
 				elif worked:
-					chars.append('*')
+					ch = '*'
 				else:
-					chars.append(_terrain_char(p))
+					ch = _terrain_char(p)
+				cell_chars[(dx, dy)] = ch
+				if p.isWater():
+					water_cells[(dx, dy)] = (x, y, p, bool(p.isLake()), _water_type(p))
+				ft = _feature_tag(p)
+				if ft in ('for', 'jng'):
+					cover[ft] = cover.get(ft, 0) + 1
+				packed_tiles.append(_pack_tile(p, me_team_id, omni, worked))
 				n = _plot_notable(p, me, me_team_id, omni)
 				if worked:
 					if n is None:
@@ -1638,21 +1874,55 @@ def _rpc_map(params, host_ctx):
 							'ylds': [p.calculateYield(0, True), p.calculateYield(1, True), p.calculateYield(2, True)],
 							'vis': True,
 						}
+						if ft:
+							n['feat'] = ft
+						if p.getOwner() >= 0:
+							n['owner'] = p.getOwner()
 						_attach_plot_terrain(n, p, me_team_id, omni)
 					n['worked'] = True
 				if n:
 					notables.append(n)
+
+		# Crop all-fog outer rows/cols for region mode (keep full 5x5 for city_cross)
+		if mode == 'region' and any_revealed:
+			crop_dys = [(dy, y) for dy, y in valid_dys if min_dy <= dy <= max_dy]
+			crop_dxs = [(dx, x) for dx, x in valid_dxs if min_dx <= dx <= max_dx]
+		else:
+			crop_dys = valid_dys
+			crop_dxs = valid_dxs
+
+		rows = []
+		present_chars = set()
+		for dy, y in crop_dys:
+			chars = []
+			for dx, x in crop_dxs:
+				ch = cell_chars.get((dx, dy), '?')
+				chars.append(ch)
+				present_chars.add(ch)
 			rows.append('%2d: %s' % (y, ''.join(chars)))
-		return {
+
+		x_coords = [x for _, x in crop_dxs]
+		y_coords = [y for _, y in crop_dys]
+		bounds = [x_coords[0], y_coords[-1], x_coords[-1], y_coords[0]] if (x_coords and y_coords) else [cx, cy, cx, cy]
+		water_bodies = _summarize_water_bodies(water_cells, me_team_id, omni)
+
+		res = {
 			'state_version': host_ctx.get('state_version'),
 			'mode': mode,
 			'map_size': [w, h],
 			'center': [cx, cy],
 			'radius': rad,
-			'legend': '?=fog .=ocean(salt) ~=coast(salt) L=lake(fresh) g/G=grass/hill p/P=plains/hill d/D=desert/hill t/T=tundra/hill s/S=snow/hill ^=peak C=our_city E=other_city *=worked',
+			'bounds': bounds,
+			'x_coords': x_coords,
+			'legend': _build_dynamic_legend(present_chars),
 			'grid': rows,
+			'water_bodies': water_bodies,
 			'notables': notables,
+			'_tiles': packed_tiles,
 		}
+		if cover:
+			res['cover'] = cover
+		return res
 
 	if mode == 'worker_tasks':
 		# Ranked unimproved tiles inside our cities' fat crosses (high-signal worker advisor)

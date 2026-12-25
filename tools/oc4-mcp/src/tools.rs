@@ -4,7 +4,7 @@ use crate::discovery::{
     binary_supports_control_bridge, enclosing_app_bundle, expand_tilde, is_civ4_root,
     normalize_binary_path, RuntimeConfig,
 };
-use crate::format::{format_turn_brief, slice_setup_catalog};
+use crate::format::{format_local_map_compact, format_turn_brief, slice_setup_catalog};
 use crate::js::{check_mode_allows_orders, run_civ4_eval};
 use crate::store::{write_atomic, LocalStore, SavedRuntimeConfig, TurnReminder};
 use anyhow::{anyhow, Result};
@@ -232,7 +232,12 @@ impl AppState {
         Some(LocalStore::game_key(mod_folder, seed, civ, leader))
     }
 
-    async fn enrich_turn_brief(&self, raw_brief: Value, mod_folder: &str, since_turn: Option<i64>) -> Value {
+    async fn enrich_turn_brief(&self, mut raw_brief: Value, mod_folder: &str, since_turn: Option<i64>) -> Value {
+        if let Some(lm) = raw_brief.get("local_map").cloned() {
+            if let Some(obj) = raw_brief.as_object_mut() {
+                obj.insert("local_map".into(), format_local_map_compact(&lm));
+            }
+        }
         if let Some(key) = self.game_key_from_brief(mod_folder, &raw_brief) {
             let auto_delta = self.store.record_snapshot_from_brief(&key, &raw_brief);
             let turn = raw_brief.get("turn").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -270,8 +275,8 @@ Execute sandboxed ES2020 JavaScript against the fair-play `civ` SDK in a single 
 - civ.economy() | civ.civics() | civ.victory() | civ.demographics()\n\
 - civ.research(mode?, targetTech?) -> mode:'available'|'path_to'|'completed'|'great_people'\n\
 - civ.diplomacy(playerId?) -> met civs, attitudes, deals, tradables, active diplo\n\
-- civ.map.region(x?, y?, radius?) -> {ascii, notables, grid, center, legend} (default r=6; ~=coast(salt), .=ocean(salt), L=lake(fresh))\n\
-- civ.map.cityCross(cityId) -> BFC tiles (*=worked) + ascii\n\
+- civ.map.region(x?, y?, radius?) -> cropped spaced grid + X-ruler + dynamic legend + water_bodies + high-signal notables (default r=6; ~=coast(salt), .=ocean(salt), L=lake(fresh)). In JS: .at(x,y) & .tiles() query EVERY revealed tile; returning the object serializes compactly via .ascii (no duplication)\n\
+- civ.map.cityCross(cityId) -> BFC tiles (*=worked) + .at(x,y)/.tiles() + compact .ascii\n\
 - civ.map.plot(x, y) | civ.plotHelp(x, y) -> structured terrain, plot_type, water_type ('lake'|'coast'|'ocean'), is_lake, is_fresh_water, is_coastal_land, feature, yields, help\n\
 - civ.map.settleSites() | civ.map.workerTasks() | civ.map.threats() | civ.map.resources(includeForeign?) | civ.map.borders()\n\
 - civ.combatOdds(unitId, x, y) | civ.path(unitId, x, y) | civ.pedia(query, category?)\n\

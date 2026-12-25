@@ -69,8 +69,9 @@ pub fn format_turn_brief(brief: &Value, delta: Option<&Value>, reminders: &[Valu
     out
 }
 
-/// Renders a map region response into a compact text block (ASCII grid + legend + concise notables)
-/// to minimize token consumption while preserving spatial clarity.
+/// Renders a map region response into a compact text block (cropped spaced ASCII grid with aligned
+/// X-ruler + dynamic legend + water topology + cover summary + high-signal notables) to minimize
+/// token consumption while eliminating BPE column-counting and water-type ambiguity.
 pub fn format_map_text(val: &Value) -> String {
     let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("");
     if mode != "region" && mode != "city_cross" {
@@ -89,20 +90,129 @@ pub fn format_map_text(val: &Value) -> String {
         mode, cx, cy, rad, sv
     ));
     if let Some(leg) = val.get("legend").and_then(|v| v.as_str()) {
-        s.push_str(&format!("Legend: {}\n", leg));
+        if !leg.is_empty() {
+            s.push_str(&format!("Legend: {}\n", leg));
+        }
     }
-    // Column header for X coordinates
-    let min_x = cx - rad;
-    let max_x = cx + rad;
-    s.push_str(&format!("X: {}..{}\n", min_x, max_x));
+
+    // Parse grid rows to determine exact y-label width for 1:1 column alignment
+    let mut parsed_rows: Vec<(String, String)> = Vec::new();
+    let mut y_width: usize = 2;
     if let Some(rows) = val.get("grid").and_then(|v| v.as_array()) {
         for r in rows {
             if let Some(line) = r.as_str() {
-                s.push_str(line);
-                s.push('\n');
+                if let Some((y_part, cells)) = line.split_once(": ") {
+                    let yt = y_part.trim().to_string();
+                    y_width = y_width.max(yt.len());
+                    parsed_rows.push((yt, cells.to_string()));
+                } else {
+                    parsed_rows.push((String::new(), line.to_string()));
+                }
             }
         }
     }
+
+    // Build X-axis ruler directly aligned above spaced grid columns
+    let x_coords: Vec<i64> = val
+        .get("x_coords")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+        .filter(|v: &Vec<i64>| !v.is_empty())
+        .unwrap_or_else(|| ((cx - rad)..=(cx + rad)).collect());
+
+    if !x_coords.is_empty() {
+        let digits: Vec<String> = x_coords
+            .iter()
+            .map(|x| format!("{}", x.rem_euclid(10)))
+            .collect();
+        let x_first = x_coords.first().copied().unwrap_or(0);
+        let x_last = x_coords.last().copied().unwrap_or(0);
+        // Prefix width matches `{:>y_width}: ` (length y_width + 2)
+        let prefix = format!("{:>width$}: ", "X", width = y_width);
+        s.push_str(&format!("{}{} ({}..{})\n", prefix, digits.join(" "), x_first, x_last));
+    }
+
+    for (yt, cells) in &parsed_rows {
+        let spaced: Vec<String> = cells.chars().map(|c| c.to_string()).collect();
+        if yt.is_empty() {
+            s.push_str(&spaced.join(" "));
+        } else {
+            s.push_str(&format!("{:>width$}: {}", yt, spaced.join(" "), width = y_width));
+        }
+        s.push('\n');
+    }
+
+    // Fair-play water topology summary (grouped by revealed connected components, salt vs lake)
+    if let Some(wb) = val.get("water_bodies").and_then(|v| v.as_array()) {
+        if !wb.is_empty() {
+            let mut salt_parts = Vec::new();
+            let mut lake_coords = Vec::new();
+            let mut big_lakes = Vec::new();
+            for b in wb {
+                let is_lake = b.get("lake").and_then(|v| v.as_bool()) == Some(true);
+                let tiles = b.get("tiles").and_then(|v| v.as_i64()).unwrap_or(0);
+                let dir = b.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+                let fog = b.get("touches_fog").and_then(|v| v.as_bool()) == Some(true);
+                if is_lake {
+                    if let Some(coords) = b.get("coords").and_then(|v| v.as_array()) {
+                        let pts: Vec<String> = coords
+                            .iter()
+                            .filter_map(|c| {
+                                let x = c.get(0)?.as_i64()?;
+                                let y = c.get(1)?.as_i64()?;
+                                Some(format!("({},{})", x, y))
+                            })
+                            .collect();
+                        if !pts.is_empty() {
+                            let tag = if fog {
+                                format!("{}[fog]", pts.join("+"))
+                            } else {
+                                pts.join("+")
+                            };
+                            lake_coords.push(tag);
+                            continue;
+                        }
+                    }
+                    let fog_s = if fog { ",fog" } else { "" };
+                    big_lakes.push(format!("{} lake(fresh) ({}t{})", dir, tiles, fog_s));
+                } else {
+                    let kind = b.get("kind").and_then(|v| v.as_str()).unwrap_or("coast");
+                    let x0 = b.pointer("/bbox/0").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let y0 = b.pointer("/bbox/1").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let x1 = b.pointer("/bbox/2").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let y1 = b.pointer("/bbox/3").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let fog_s = if fog { ",fog" } else { "" };
+                    salt_parts.push(format!(
+                        "{} {}(salt) {}..{},{}..{} ({}t{})",
+                        dir, kind, x0, x1, y0, y1, tiles, fog_s
+                    ));
+                }
+            }
+            let mut w_all = salt_parts;
+            w_all.extend(big_lakes);
+            if !lake_coords.is_empty() {
+                w_all.push(format!("lakes(fresh): {}", lake_coords.join(", ")));
+            }
+            if !w_all.is_empty() {
+                s.push_str(&format!("Water: {}\n", w_all.join("; ")));
+            }
+        }
+    }
+
+    // Compact forest/jungle cover count (replaces noisy bare forest/jungle notable lines)
+    if let Some(cov) = val.get("cover").and_then(|v| v.as_object()) {
+        let mut cparts = Vec::new();
+        if let Some(n) = cov.get("for").and_then(|v| v.as_i64()).filter(|&n| n > 0) {
+            cparts.push(format!("forest={}", n));
+        }
+        if let Some(n) = cov.get("jng").and_then(|v| v.as_i64()).filter(|&n| n > 0) {
+            cparts.push(format!("jungle={}", n));
+        }
+        if !cparts.is_empty() {
+            s.push_str(&format!("Cover: {}\n", cparts.join(" ")));
+        }
+    }
+
     if let Some(notables) = val.get("notables").and_then(|v| v.as_array()) {
         if !notables.is_empty() {
             s.push_str("Notables:\n");
@@ -114,6 +224,10 @@ pub fn format_map_text(val: &Value) -> String {
                     let pop = n.get("city_pop").and_then(|v| v.as_i64()).unwrap_or(0);
                     let ow = n.get("city_owner").and_then(|v| v.as_i64()).unwrap_or(-1);
                     parts.push(format!("CITY:{} p{} (P{})", c, pop, ow));
+                } else if n.get("foreign").and_then(|v| v.as_bool()) == Some(true) {
+                    if let Some(ow) = n.get("owner").and_then(|v| v.as_i64()) {
+                        parts.push(format!("P{}", ow));
+                    }
                 }
                 if let Some(t) = n.get("terrain").and_then(|v| v.as_str()) {
                     if n.get("water").and_then(|v| v.as_bool()) == Some(true) {
@@ -177,6 +291,19 @@ pub fn format_map_text(val: &Value) -> String {
         }
     }
     s
+}
+
+/// Compacts a `local_map` bundle (e.g. inside `civ4_brief(include=['local_map'])`) so raw
+/// `_tiles`, `grid`, and `notables` are not duplicated alongside the formatted text view.
+pub fn format_local_map_compact(val: &Value) -> Value {
+    let ascii = format_map_text(val);
+    json!({
+        "mode": val.get("mode").cloned().unwrap_or(json!("region")),
+        "center": val.get("center").cloned().unwrap_or(Value::Null),
+        "radius": val.get("radius").cloned().unwrap_or(Value::Null),
+        "bounds": val.get("bounds").cloned().unwrap_or(Value::Null),
+        "ascii": ascii,
+    })
 }
 
 /// Formats `inspect_empire(detail="summary")` for cities/units as ultra-compact TSV (~60% fewer tokens).
@@ -318,8 +445,14 @@ mod tests {
             "mode": "region",
             "center": [10, 15],
             "radius": 1,
-            "legend": "?=fog .=ocean(salt) ~=coast(salt) L=lake(fresh) g=grass",
+            "x_coords": [9, 10, 11],
+            "legend": "?=fog ~=coast(salt) L=lake(fresh) g/G=grass/hill p=plains C=our_city",
             "grid": ["16: ?gL", "15: gCg", "14: ~pG"],
+            "water_bodies": [
+                {"kind": "coast", "lake": false, "fresh_water": false, "tiles": 1, "dir": "SW", "bbox": [9, 14, 9, 14], "touches_fog": true},
+                {"kind": "lake", "lake": true, "fresh_water": true, "tiles": 1, "dir": "NE", "bbox": [11, 16, 11, 16], "coords": [[11, 16]], "touches_fog": false}
+            ],
+            "cover": {"for": 2, "jng": 1},
             "notables": [
                 {"x": 10, "y": 15, "city": "Rome", "city_pop": 1, "city_owner": 0, "terrain": "GRASS", "res": "CORN", "river": true, "fresh_water": true, "ylds": [3,1,1]},
                 {"x": 9, "y": 14, "terrain": "COAST", "water": true, "water_type": "coast", "lake": false, "fresh_water": false, "ylds": [1,0,2]},
@@ -327,12 +460,15 @@ mod tests {
             ]
         });
         let txt = format_map_text(&val);
-        assert!(txt.contains("15: gCg"));
+        assert!(txt.contains(" X: 9 0 1 (9..11)"));
+        assert!(txt.contains("15: g C g"));
+        assert!(txt.contains("Water: SW coast(salt) 9..9,14..14 (1t,fog); lakes(fresh): (11,16)"));
+        assert!(txt.contains("Cover: forest=2 jungle=1"));
         assert!(txt.contains("CITY:Rome p1 (P0) GRASS res:CORN riv fresh 3/1/1"));
         assert!(txt.contains("(9,14) COAST(salt) 1/0/2"));
         assert!(txt.contains("(11,16) LAKE(fresh) 2/0/2"));
         // Verify compact token footprint
-        assert!(txt.len() < 420);
+        assert!(txt.len() < 560);
     }
 
     #[test]

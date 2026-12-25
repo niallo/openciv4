@@ -203,6 +203,84 @@ function _call(method, params) {
   return parsed;
 }
 
+function _unpackTile(row) {
+  const f = row[10] || '';
+  const isWater = f.indexOf('w') >= 0;
+  const isLake = f.indexOf('l') >= 0;
+  const terrain = row[2];
+  let waterType = null;
+  if (isWater) {
+    waterType = isLake ? 'lake' : (terrain && terrain.indexOf('COAST') >= 0 ? 'coast' : 'ocean');
+  }
+  const obj = {
+    x: row[0],
+    y: row[1],
+    terrain: terrain,
+    plot_type: row[3],
+    water_type: waterType,
+    is_water: isWater,
+    is_lake: isLake,
+    is_fresh_water: f.indexOf('f') >= 0,
+    is_coastal: f.indexOf('c') >= 0,
+    is_river: f.indexOf('r') >= 0,
+    feat: row[4],
+    res: row[5],
+    imp: row[6],
+    route: row[7],
+    owner: row[8],
+    ylds: row[9],
+    vis: f.indexOf('v') >= 0,
+    worked: f.indexOf('k') >= 0,
+  };
+  if (row[11]) obj.city = row[11];
+  if (row[12]) obj.units = row[12];
+  return obj;
+}
+
+function _wrapRegion(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const packed = raw._tiles || [];
+  let unpacked = null;
+  let index = null;
+  function ensure() {
+    if (unpacked !== null) return;
+    unpacked = new Array(packed.length);
+    index = Object.create(null);
+    for (let i = 0; i < packed.length; i++) {
+      const t = _unpackTile(packed[i]);
+      unpacked[i] = t;
+      index[t.x + ',' + t.y] = t;
+    }
+  }
+  const reg = {
+    state_version: raw.state_version,
+    mode: raw.mode,
+    map_size: raw.map_size,
+    center: raw.center,
+    radius: raw.radius,
+    bounds: raw.bounds,
+    x_coords: raw.x_coords,
+    legend: raw.legend,
+    grid: raw.grid,
+    water_bodies: raw.water_bodies || [],
+    cover: raw.cover || {},
+    notables: raw.notables || [],
+    ascii: raw.ascii || '',
+    at: (x, y) => { ensure(); return index[x + ',' + y] || null; },
+    tiles: () => { ensure(); return unpacked.slice(); },
+    // Serialize compactly without duplicating grid + notables + _tiles + ascii
+    toJSON: () => ({
+      state_version: raw.state_version,
+      mode: raw.mode,
+      center: raw.center,
+      radius: raw.radius,
+      bounds: raw.bounds,
+      ascii: raw.ascii || '',
+    }),
+  };
+  return reg;
+}
+
 const civ = {
   status: () => _call('session.status', {}),
   brief: (opts) => _call('game.turn_brief', opts || {}),
@@ -239,9 +317,9 @@ const civ = {
       const p = { mode: 'region', radius: radius || 6 };
       if (x !== undefined && x !== null) p.x = x;
       if (y !== undefined && y !== null) p.y = y;
-      return _call('game.map', p);
+      return _wrapRegion(_call('game.map', p));
     },
-    cityCross: (cityId) => _call('game.map', { mode: 'city_cross', city_id: cityId }),
+    cityCross: (cityId) => _wrapRegion(_call('game.map', { mode: 'city_cross', city_id: cityId })),
     plot: (x, y) => _call('game.simulate', { kind: 'plot_help', x, y }),
     settleSites: () => _call('game.map', { mode: 'settle_sites' }).sites || [],
     workerTasks: () => _call('game.map', { mode: 'worker_tasks' }).tasks || [],
@@ -444,5 +522,52 @@ mod tests {
         assert_eq!(res.annotations.len(), 1);
         assert_eq!(res.queued_orders.len(), 1);
         assert_eq!(res.queued_orders[0]["tech"], "TECH_HUNTING");
+    }
+
+    #[tokio::test]
+    async fn test_eval_wrap_region_at_tiles_and_compact_json() {
+        let st = test_state();
+        let code = r#"
+const reg = _wrapRegion({
+  state_version: 't8.v1',
+  mode: 'region',
+  center: [14, 21],
+  radius: 2,
+  bounds: [13, 20, 15, 22],
+  grid: ['22: gLg', '21: g~g'],
+  notables: [{ x: 15, y: 21, terrain: 'GRASS' }],
+  water_bodies: [{ kind: 'coast', lake: false, tiles: 1 }],
+  ascii: 'COMPACT_ASCII',
+  _tiles: [
+    [14, 21, 'COAST', 'water', null, null, null, null, null, [1,0,3], 'wv', null, null],
+    [14, 22, 'COAST', 'water', null, null, null, null, 0, [2,0,3], 'wlfv', null, null],
+    [15, 21, 'GRASS', 'land', 'jng', null, null, null, null, [1,0,0], 'cv', null, null]
+  ]
+});
+return {
+  salt: reg.at(14, 21),
+  lake: reg.at(14, 22),
+  shore: reg.at(15, 21),
+  missing: reg.at(99, 99),
+  tileCount: reg.tiles().length,
+  serialized: JSON.parse(JSON.stringify(reg))
+};
+"#;
+        let res = run_civ4_eval(st, code.into(), false, false).await.unwrap();
+        assert_eq!(res.value["salt"]["water_type"], "coast");
+        assert_eq!(res.value["salt"]["is_lake"], false);
+        assert_eq!(res.value["salt"]["is_fresh_water"], false);
+        assert_eq!(res.value["lake"]["water_type"], "lake");
+        assert_eq!(res.value["lake"]["is_lake"], true);
+        assert_eq!(res.value["lake"]["is_fresh_water"], true);
+        assert_eq!(res.value["shore"]["is_coastal"], true);
+        assert_eq!(res.value["shore"]["feat"], "jng");
+        assert!(res.value["missing"].is_null());
+        assert_eq!(res.value["tileCount"], 3);
+        // Compact JSON strips duplicated grid/notables/_tiles and keeps ascii
+        assert_eq!(res.value["serialized"]["ascii"], "COMPACT_ASCII");
+        assert!(res.value["serialized"].get("grid").is_none());
+        assert!(res.value["serialized"].get("notables").is_none());
+        assert!(res.value["serialized"].get("_tiles").is_none());
     }
 }

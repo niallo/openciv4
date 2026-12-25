@@ -115,6 +115,21 @@ pub fn format_map_text(val: &Value) -> String {
                     let ow = n.get("city_owner").and_then(|v| v.as_i64()).unwrap_or(-1);
                     parts.push(format!("CITY:{} p{} (P{})", c, pop, ow));
                 }
+                if let Some(t) = n.get("terrain").and_then(|v| v.as_str()) {
+                    if n.get("water").and_then(|v| v.as_bool()) == Some(true) {
+                        if n.get("lake").and_then(|v| v.as_bool()) == Some(true) {
+                            parts.push("LAKE(fresh)".into());
+                        } else {
+                            parts.push(format!("{}(salt)", t));
+                        }
+                    } else if n.get("peak").and_then(|v| v.as_bool()) == Some(true) {
+                        parts.push("PEAK".into());
+                    } else if n.get("hills").and_then(|v| v.as_bool()) == Some(true) {
+                        parts.push(format!("{}/hill", t));
+                    } else {
+                        parts.push(t.to_string());
+                    }
+                }
                 if let Some(r) = n.get("res").and_then(|v| v.as_str()) {
                     parts.push(format!("res:{}", r));
                 }
@@ -126,6 +141,14 @@ pub fn format_map_text(val: &Value) -> String {
                 }
                 if n.get("river").and_then(|v| v.as_bool()) == Some(true) {
                     parts.push("riv".into());
+                }
+                if n.get("coastal").and_then(|v| v.as_bool()) == Some(true) {
+                    parts.push("coastal".into());
+                }
+                if n.get("fresh_water").and_then(|v| v.as_bool()) == Some(true)
+                    && n.get("water").and_then(|v| v.as_bool()) != Some(true)
+                {
+                    parts.push("fresh".into());
                 }
                 if let Some(rt) = n.get("route").and_then(|v| v.as_str()) {
                     parts.push(rt.to_lowercase());
@@ -295,17 +318,21 @@ mod tests {
             "mode": "region",
             "center": [10, 15],
             "radius": 1,
-            "legend": "?=fog g=grass",
-            "grid": ["16: ?g?", "15: gCg", "14: ~pG"],
+            "legend": "?=fog .=ocean(salt) ~=coast(salt) L=lake(fresh) g=grass",
+            "grid": ["16: ?gL", "15: gCg", "14: ~pG"],
             "notables": [
-                {"x": 10, "y": 15, "city": "Rome", "city_pop": 1, "city_owner": 0, "res": "CORN", "river": true, "ylds": [3,1,1]}
+                {"x": 10, "y": 15, "city": "Rome", "city_pop": 1, "city_owner": 0, "terrain": "GRASS", "res": "CORN", "river": true, "fresh_water": true, "ylds": [3,1,1]},
+                {"x": 9, "y": 14, "terrain": "COAST", "water": true, "water_type": "coast", "lake": false, "fresh_water": false, "ylds": [1,0,2]},
+                {"x": 11, "y": 16, "terrain": "COAST", "water": true, "water_type": "lake", "lake": true, "fresh_water": true, "ylds": [2,0,2]}
             ]
         });
         let txt = format_map_text(&val);
         assert!(txt.contains("15: gCg"));
-        assert!(txt.contains("CITY:Rome p1 (P0) res:CORN riv 3/1/1"));
-        // Verify compact token footprint (<120 chars for this snippet)
-        assert!(txt.len() < 300);
+        assert!(txt.contains("CITY:Rome p1 (P0) GRASS res:CORN riv fresh 3/1/1"));
+        assert!(txt.contains("(9,14) COAST(salt) 1/0/2"));
+        assert!(txt.contains("(11,16) LAKE(fresh) 2/0/2"));
+        // Verify compact token footprint
+        assert!(txt.len() < 420);
     }
 
     #[test]

@@ -560,12 +560,17 @@ def _city_summary(city, full=False):
 	unhappy = city.unhappyLevel(0)
 	good_h = city.goodHealth()
 	bad_h = city.badHealth(False)
+	cplot = city.plot()
+	c_team = gc.getPlayer(city.getOwner()).getTeam()
 	entry = {
 		'id': city.getID(),
 		'name': _clean_text(city.getName()),
 		'x': city.getX(),
 		'y': city.getY(),
 		'capital': bool(city.isCapital()),
+		'terrain': _terrain_short(cplot),
+		'coastal': _is_salt_coastal(cplot, c_team, False),
+		'fresh_water': bool(cplot.isFreshWater()),
 		'pop': city.getPopulation(),
 		'food_diff': food_rate,
 		'grow_turns': city.getFoodTurnsLeft() if food_rate > 0 else None,
@@ -1402,10 +1407,82 @@ def _rpc_diplomacy(params, host_ctx):
 
 # ---------------------------------------------------------------- Spatial / Map inspection
 
+def _terrain_short(plot):
+	tt = _safe_type(_gc().getTerrainInfo, plot.getTerrainType())
+	if not tt:
+		return None
+	return tt.replace('TERRAIN_', '')
+
+
+def _water_type(plot):
+	if not plot.isWater():
+		return None
+	if plot.isLake():
+		return 'lake'
+	tt = _safe_type(_gc().getTerrainInfo, plot.getTerrainType()) or ''
+	return 'coast' if 'COAST' in tt else 'ocean'
+
+
+def _is_salt_coastal(plot, me_team_id=-1, omni=False):
+	"""True iff land plot is adjacent to non-lake saltwater (not just a freshwater lake)."""
+	if plot.isWater():
+		return False
+	m = _map()
+	w, h = m.getGridWidth(), m.getGridHeight()
+	x, y = plot.getX(), plot.getY()
+	for dy in (-1, 0, 1):
+		ny = y + dy
+		if ny < 0 or ny >= h:
+			if m.isWrapY():
+				ny %= h
+			else:
+				continue
+		for dx in (-1, 0, 1):
+			if dx == 0 and dy == 0:
+				continue
+			nx = x + dx
+			if nx < 0 or nx >= w:
+				if m.isWrapX():
+					nx %= w
+				else:
+					continue
+			np = m.plot(nx, ny)
+			if not np or np.isNone():
+				continue
+			if not omni and me_team_id >= 0 and not np.isRevealed(me_team_id, False):
+				continue
+			if np.isWater() and not np.isLake():
+				return True
+	return False
+
+
+def _attach_plot_terrain(info, plot, me_team_id, omni):
+	ts = _terrain_short(plot)
+	if ts:
+		info['terrain'] = ts
+	if plot.isWater():
+		is_lake = bool(plot.isLake())
+		info['water'] = True
+		info['water_type'] = _water_type(plot)
+		info['lake'] = is_lake
+		info['fresh_water'] = is_lake
+	else:
+		if plot.isPeak():
+			info['peak'] = True
+		elif plot.isHills():
+			info['hills'] = True
+		if _is_salt_coastal(plot, me_team_id, omni):
+			info['coastal'] = True
+		if plot.isFreshWater():
+			info['fresh_water'] = True
+
+
 def _terrain_char(plot):
 	if plot.isPeak():
 		return '^'
 	if plot.isWater():
+		if plot.isLake():
+			return 'L'
 		gc = _gc()
 		tt = _safe_type(gc.getTerrainInfo, plot.getTerrainType()) or ''
 		return '~' if 'COAST' in tt else '.'
@@ -1422,7 +1499,7 @@ def _terrain_char(plot):
 	elif 'SNOW' in tt:
 		ch = 's'
 	else:
-		ch = 'l'
+		ch = 'x'
 	if plot.isHills():
 		ch = ch.upper()
 	return ch
@@ -1483,6 +1560,7 @@ def _plot_notable(plot, me, me_team_id, omni):
 	if info:
 		info['x'] = plot.getX()
 		info['y'] = plot.getY()
+		_attach_plot_terrain(info, plot, me_team_id, omni)
 		info['ylds'] = [plot.calculateYield(0, True), plot.calculateYield(1, True), plot.calculateYield(2, True)]
 		info['vis'] = bool(vis)
 		return info
@@ -1560,6 +1638,7 @@ def _rpc_map(params, host_ctx):
 							'ylds': [p.calculateYield(0, True), p.calculateYield(1, True), p.calculateYield(2, True)],
 							'vis': True,
 						}
+						_attach_plot_terrain(n, p, me_team_id, omni)
 					n['worked'] = True
 				if n:
 					notables.append(n)
@@ -1570,7 +1649,7 @@ def _rpc_map(params, host_ctx):
 			'map_size': [w, h],
 			'center': [cx, cy],
 			'radius': rad,
-			'legend': '?=fog .=ocean ~=coast g/G=grass/hill p/P=plains/hill d/D=desert/hill t/T=tundra/hill s/S=snow/hill ^=peak C=our_city E=other_city *=worked',
+			'legend': '?=fog .=ocean(salt) ~=coast(salt) L=lake(fresh) g/G=grass/hill p/P=plains/hill d/D=desert/hill t/T=tundra/hill s/S=snow/hill ^=peak C=our_city E=other_city *=worked',
 			'grid': rows,
 			'notables': notables,
 		}
@@ -1623,14 +1702,20 @@ def _rpc_map(params, host_ctx):
 						score += 30
 						reasons.append('worked')
 					if score > 0:
-						tasks.append({
+						t_entry = {
 							'x': p.getX(),
 							'y': p.getY(),
 							'city': cname,
+							'terrain': _terrain_short(p),
 							'priority': score,
 							'ylds': [p.calculateYield(0, True), p.calculateYield(1, True), p.calculateYield(2, True)],
 							'reasons': reasons,
-						})
+						}
+						if p.isHills():
+							t_entry['hills'] = True
+						if p.isFreshWater():
+							t_entry['fresh_water'] = True
+						tasks.append(t_entry)
 		tasks.sort(key=lambda e: e['priority'], reverse=True)
 		return {'state_version': host_ctx.get('state_version'), 'mode': 'worker_tasks', 'tasks': tasks[:20]}
 
@@ -1658,16 +1743,21 @@ def _rpc_map(params, host_ctx):
 						b = np.getBonusType(me_team_id if not omni else -1)
 						if b >= 0:
 							res.append(_u(gc.getBonusInfo(b).getType()).replace('BONUS_', ''))
-			sites.append({
+			s_entry = {
 				'x': p.getX(),
 				'y': p.getY(),
+				'terrain': _terrain_short(p),
 				'found_value': fv,
-				'coastal': bool(p.isCoastalLand()),
+				'coastal': _is_salt_coastal(p, me_team_id, omni),
 				'river': bool(p.isRiver()),
 				'hills': bool(p.isHills()),
 				'fresh_water': bool(p.isFreshWater()),
 				'resources': sorted(list(set(res))),
-			})
+			}
+			ft = _feature_tag(p)
+			if ft:
+				s_entry['feat'] = ft
+			sites.append(s_entry)
 		sites.sort(key=lambda e: e['found_value'], reverse=True)
 		return {'state_version': host_ctx.get('state_version'), 'mode': 'settle_sites', 'sites': sites[:15]}
 
@@ -1694,7 +1784,18 @@ def _rpc_map(params, host_ctx):
 							'hp': u.currHitPoints(),
 						})
 			if hostiles:
-				threats.append({'x': p.getX(), 'y': p.getY(), 'owner': p.getOwner(), 'units': hostiles})
+				th_entry = {
+					'x': p.getX(),
+					'y': p.getY(),
+					'owner': p.getOwner(),
+					'defense_modifier': p.defenseModifier(gc.getPlayer(hostiles[0]['owner']).getTeam(), False, False),
+					'units': hostiles,
+				}
+				_attach_plot_terrain(th_entry, p, me_team_id, omni)
+				ft = _feature_tag(p)
+				if ft:
+					th_entry['feat'] = ft
+				threats.append(th_entry)
 		return {'state_version': host_ctx.get('state_version'), 'mode': 'threats', 'threats': threats[:30]}
 
 	if mode == 'resources':
@@ -1711,14 +1812,19 @@ def _rpc_map(params, host_ctx):
 			owner = p.getOwner()
 			if owner != me and owner >= 0 and not params.get('include_foreign', False):
 				continue
-			found.append({
+			r_entry = {
 				'x': p.getX(),
 				'y': p.getY(),
 				'resource': _u(gc.getBonusInfo(b).getType()),
 				'owner': owner,
 				'improvement': _safe_type(gc.getImprovementInfo, p.getImprovementType()),
 				'route': _safe_type(gc.getRouteInfo, p.getRouteType()),
-			})
+			}
+			_attach_plot_terrain(r_entry, p, me_team_id, omni)
+			ft = _feature_tag(p)
+			if ft:
+				r_entry['feat'] = ft
+			found.append(r_entry)
 		return {'state_version': host_ctx.get('state_version'), 'mode': 'resources', 'resources': found[:60]}
 
 	if mode == 'borders':
@@ -1757,11 +1863,51 @@ def _rpc_simulate(params, host_ctx):
 		p = _map().plot(x, y)
 		if not p or p.isNone():
 			raise ValueError('plot out of bounds')
-		if me >= 0 and not _allow_omniscient(params):
-			if not p.isRevealed(gc.getPlayer(me).getTeam(), False):
+		omni = _allow_omniscient(params)
+		me_team_id = gc.getPlayer(me).getTeam() if me >= 0 else -1
+		if me >= 0 and not omni:
+			if not p.isRevealed(me_team_id, False):
 				return {'x': x, 'y': y, 'revealed': False, 'help': u'Unrevealed tile'}
 		txt = _clean_text(oc4host.mcp_plot_help(x, y))
-		return {'x': x, 'y': y, 'revealed': True, 'help': txt}
+		tt_full = _safe_type(gc.getTerrainInfo, p.getTerrainType())
+		tt_name = _safe_desc(gc.getTerrainInfo, p.getTerrainType())
+		is_water = bool(p.isWater())
+		is_lake = bool(p.isLake()) if is_water else False
+		is_fresh = is_lake if is_water else bool(p.isFreshWater())
+		is_coastal = _is_salt_coastal(p, me_team_id, omni) if not is_water else False
+		if p.isPeak():
+			plot_type = 'peak'
+		elif p.isHills():
+			plot_type = 'hills'
+		elif is_water:
+			plot_type = 'water'
+		else:
+			plot_type = 'land'
+		res = {
+			'x': x,
+			'y': y,
+			'revealed': True,
+			'terrain': tt_full,
+			'terrain_name': tt_name,
+			'plot_type': plot_type,
+			'feature': _safe_type(gc.getFeatureInfo, p.getFeatureType()),
+			'is_water': is_water,
+			'is_lake': is_lake,
+			'is_fresh_water': is_fresh,
+			'is_coastal_land': is_coastal,
+			'is_river': bool(p.isRiver()),
+			'yields': [p.calculateYield(0, True), p.calculateYield(1, True), p.calculateYield(2, True)],
+			'owner': p.getOwner() if p.getOwner() >= 0 else None,
+			'bonus': _safe_type(gc.getBonusInfo, p.getBonusType(me_team_id if (me >= 0 and not omni) else -1)),
+			'improvement': _safe_type(gc.getImprovementInfo, p.getImprovementType()),
+			'route': _safe_type(gc.getRouteInfo, p.getRouteType()),
+			'help': txt,
+		}
+		if is_water:
+			res['water_type'] = _water_type(p)
+		if me >= 0:
+			res['defense_modifier'] = p.defenseModifier(me_team_id, False, False)
+		return res
 
 	if kind == 'combat_odds':
 		if me < 0:

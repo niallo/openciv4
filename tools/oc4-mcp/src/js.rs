@@ -242,6 +242,7 @@ const civ = {
       return _call('game.map', p);
     },
     cityCross: (cityId) => _call('game.map', { mode: 'city_cross', city_id: cityId }),
+    plot: (x, y) => _call('game.simulate', { kind: 'plot_help', x, y }),
     settleSites: () => _call('game.map', { mode: 'settle_sites' }).sites || [],
     workerTasks: () => _call('game.map', { mode: 'worker_tasks' }).tasks || [],
     threats: () => _call('game.map', { mode: 'threats' }).threats || [],

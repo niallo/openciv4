@@ -270,10 +270,11 @@ Execute sandboxed ES2020 JavaScript against the fair-play `civ` SDK in a single 
 - civ.economy() | civ.civics() | civ.victory() | civ.demographics()\n\
 - civ.research(mode?, targetTech?) -> mode:'available'|'path_to'|'completed'|'great_people'\n\
 - civ.diplomacy(playerId?) -> met civs, attitudes, deals, tradables, active diplo\n\
-- civ.map.region(x?, y?, radius?) -> {ascii, notables, grid, center} (default r=6)\n\
+- civ.map.region(x?, y?, radius?) -> {ascii, notables, grid, center, legend} (default r=6; ~=coast(salt), .=ocean(salt), L=lake(fresh))\n\
 - civ.map.cityCross(cityId) -> BFC tiles (*=worked) + ascii\n\
+- civ.map.plot(x, y) | civ.plotHelp(x, y) -> structured terrain, plot_type, water_type ('lake'|'coast'|'ocean'), is_lake, is_fresh_water, is_coastal_land, feature, yields, help\n\
 - civ.map.settleSites() | civ.map.workerTasks() | civ.map.threats() | civ.map.resources(includeForeign?) | civ.map.borders()\n\
-- civ.combatOdds(unitId, x, y) | civ.path(unitId, x, y) | civ.plotHelp(x, y) | civ.pedia(query, category?)\n\
+- civ.combatOdds(unitId, x, y) | civ.path(unitId, x, y) | civ.pedia(query, category?)\n\
 - civ.annotate({action:'add_sign'|'highlight'|'clear', x?, y?, label?, color?, border?, highlight?, focus?, clear_previous?, toast?})\n\
 - civ.focusCamera(x, y) | civ.focusEntity('city'|'unit', id)\n\
 - civ.order(obj) -> queue game order (requires mode='act' + expected_state_version, or dry_run=true). Kinds: set_research{tech}, city_order{city_id,item_type,item,append?}, city_task{city_id,task,...}, unit_mission{unit_id,mission,x?,y?}, unit_action{unit_id,action_id}, unit_promote{unit_id,promotion}, set_sliders{science?,culture?,espionage?}, change_civics{civics}, convert_religion{religion}, answer_popup{popup_id,button}, diplomacy_action{...}, end_turn{}.";
